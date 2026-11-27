@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -304,5 +305,30 @@ func TestPFControlPlaneTags(t *testing.T) {
 				t.Fatalf("block=%t: %s", block, rules)
 			}
 		}
+	}
+}
+
+// The guard's drift checks depend on reading back a nested anchor that pfctl
+// loaded. Exercise that contract on a scratch anchor below the CI hook.
+func TestPFAnchorReadback(t *testing.T) {
+	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
+		t.Skip("requires a disposable elevated CI runner")
+	}
+	cfg := tunx.RouteConfig{PriorityBase: 99}
+	name := anchor(cfg)
+	t.Cleanup(func() { _, _ = pf("-a", name, "-F", "rules") })
+	cmd := exec.Command("/sbin/pfctl", "-R", "-a", name, "-f", "-")
+	cmd.Stdin = strings.NewReader("pass out on lo0 all no state tag tunx_99\n")
+	out, err := cmd.CombinedOutput()
+	t.Logf("load: %v %s", err, out)
+	for _, args := range [][]string{{"-v", "-s", "Anchors"}, {"-a", "tunx", "-s", "Anchors"}, {"-a", name, "-s", "rules"}} {
+		out, err = exec.Command("/sbin/pfctl", args...).CombinedOutput()
+		t.Logf("pfctl %v: %v\n%s", args, err, out)
+	}
+	exists, err := hasPFAnchor(name)
+	t.Logf("DIOCGETRULESETS %s: %v %v", name, exists, err)
+	rules, err := anchorRules(cfg)
+	if err != nil || strings.TrimSpace(rules) == "" {
+		t.Fatalf("readback %q %v", rules, err)
 	}
 }

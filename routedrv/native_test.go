@@ -161,6 +161,12 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	}
 	table, err := readTable(true, cfg.Table)
 	if err != nil || !table[row].marked {
+		for k, v := range table {
+			if k.Dst == row.Dst {
+				t.Logf("table row %+v %+v", k, v)
+			}
+		}
+		t.Logf("journal routes %+v plan %+v", nr.p.log.Routes, nr.plan)
 		t.Fatal("close rollback", table[row], err, closeErr)
 	}
 	contendCtx, cancelContend := context.WithTimeout(t.Context(), 8*time.Second)
