@@ -1,0 +1,121 @@
+version: "2"
+
+linters:
+  default: all
+  disable:
+    # Formatting and naming style that gofmt and the code's idiom already
+    # settle: blank-line placement, short names in short scopes, the
+    # if err := f(); err != nil form, embedded-field spacing.
+    - wsl
+    - wsl_v5
+    - nlreturn
+    - varnamelen
+    - noinlineerr
+    - embeddedstructfieldcheck
+    - lll
+    # Zero values are ready to use throughout the package; literals name
+    # only the fields they set.
+    - exhaustruct
+    - exhaustruct_v5
+    # The hot paths and the parsers are written out in one function on
+    # purpose, so that the fast path stays inlined and free of calls; size
+    # metrics flag exactly those.
+    - cyclop
+    - gocognit
+    - gocyclo
+    - nestif
+    - funlen
+    - maintidx
+    # Packages share packet and device contracts within the module.
+    - depguard
+    # Deprecated, replaced by gomodguard_v2.
+    - gomodguard
+    # Package state is deliberate: pooled buffers and shared sentinels.
+    - gochecknoglobals
+    # Constants are explained where they are used.
+    - mnd
+    # Internal assertions select the concrete device created by the driver.
+    - forcetypeassert
+    # Drivers propagate the native device and system call errors.
+    - wrapcheck
+    # Driver factories return device interfaces.
+    - ireturn
+    # Functions are ordered by topic, next to the code they serve.
+    - funcorder
+    # Package-prefixed errors.New values are returned where they arise;
+    # callers never match them, so sentinel variables would only add
+    # package state.
+    - err113
+    # Driver tests use real interfaces and inspect the package's internal state.
+    - paralleltest
+    - tparallel
+    - testpackage
+    # Named results document what a function returns.
+    - nonamedreturns
+    # Functions that find nothing return a nil value and a nil error; the
+    # doc comments say so, and a sentinel would only be tested and dropped.
+    - nilnil
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        # Checked on its own, as fieldalignment; what remains are
+        # pointer-byte reports, for which fields keep their order of meaning.
+        - fieldalignment
+    staticcheck:
+      checks: [all]
+    exhaustive:
+      default-signifies-exhaustive: true
+    errorlint:
+      # Readers return io.EOF itself, never wrapped, and the code compares
+      # it as the io.Reader contract tells; a wrapped io.EOF is not one.
+      comparison: false
+    gosec:
+      excludes:
+        # The encoders store the low bytes of lengths and values that the
+        # code has checked against the field's range; truncating is the
+        # encoding, and most conversions are on bytes and shifts.
+        - G115
+    thelper:
+      tb:
+        # testing.TB parameters are named t as the tests' other helpers
+        # name theirs.
+        name: false
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+  exclusions:
+    rules:
+      # Driver tests inspect local paths and use sockets in isolated namespaces.
+      - path: _test\.go
+        linters:
+          - noctx
+          - gosec
+      # Tests reuse err in inner scopes, and the examples set fields to show
+      # how to configure them.
+      - path: _test\.go
+        linters:
+          - govet
+        text: "^(shadow|unusedwrite):"
+      # Handlers and fakes take the parameters their interface gives.
+      - path: _test\.go
+        linters:
+          - revive
+        text: "unused-parameter|context-as-argument"
+      # Helpers take the values that the test around them happens to use;
+      # slices that the tests build are short.
+      - path: _test\.go
+        linters:
+          - unparam
+          - prealloc
+      # Tests build errors in place, repeat their case names and unpack
+      # fixtures they partly ignore.
+      - path: _test\.go
+        linters:
+          - err113
+          - goconst
+          - dogsled
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0

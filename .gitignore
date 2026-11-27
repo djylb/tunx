@@ -1,0 +1,4 @@
+/tundrv/wintun/*/*.dll
+/tundrv/wintun/LICENSE-wintun.txt
+*.test
+*.exe

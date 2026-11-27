@@ -1,0 +1,422 @@
+//go:build linux
+
+package rtnl
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"slices"
+	"sync"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/djylb/tunx"
+	"github.com/djylb/tunx/internal/prefixes"
+)
+
+// Rule priorities of the intercept policy (before the main table's 32766),
+// per family: main without its default routes first, then every unmarked
+// packet to the intercept table.
+const (
+	prioSuppress  = 12
+	prioIntercept = 13
+	fibRuleInvert = 0x2 // FIB_RULE_INVERT
+	rtnhOnlink    = 0x4 // RTNH_F_ONLINK
+)
+
+// Router manages the routing policy of one interface. In its own table, via ranges go out
+// the interface (through a gateway on link, or as device routes) and
+// throw ranges fall back to the main table; per family with any range,
+// two rules send every packet not marked mark to that table after the
+// main table's specific routes (its default routes suppressed), so marked
+// sockets never take these routes.
+// Only the interface's own table and the two rules are touched. Its netlink socket is opened in the calling thread's
+// namespace, so Set may run on any goroutine.
+type Router struct {
+	policyState
+	rules     map[ruleKey]bool
+	mu        sync.Mutex
+	shared    *Rules
+	w         *watch
+	version   uint64
+	fd, index int
+	cfg       tunx.RouteConfig
+	watchOnce sync.Once
+}
+
+// OpenRouter binds the interface and policy sockets in the calling namespace.
+// Routers from the same factory share rule references.
+func OpenRouter(name string, c tunx.RouteConfig, shared *Rules) (*Router, error) {
+	ifi, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := socket()
+	if err != nil {
+		return nil, err
+	}
+	w, err := openWatch()
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, err
+	}
+	return &Router{owned: map[policyRoute]bool{}, shared: shared, fd: fd, w: w, index: ifi.Index, cfg: c, rules: map[ruleKey]bool{}}, nil
+}
+
+// Set installs exactly via (through gw4/gw6 of the prefix's family when
+// valid, else device routes) and throw, adding what is new and deleting
+// what is no longer wanted; a prefix in both is thrown.
+func (r *Router) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (tunx.Applied, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fd <= 0 {
+		return tunx.Applied{}, net.ErrClosed
+	}
+	if version == 0 || version < r.version {
+		return tunx.Applied{}, tunx.ErrStaleVersion
+	}
+	via, err := prefixes.Networks(via)
+	if err != nil {
+		return tunx.Applied{}, err
+	}
+	throw, err = prefixes.Networks(throw)
+	if err != nil {
+		return tunx.Applied{}, err
+	}
+	want := make(map[policyRoute]bool, len(via)+len(throw))
+	for _, p := range throw {
+		want[policyRoute{dst: p, throw: true}] = true
+	}
+	for _, p := range via {
+		if want[policyRoute{dst: p, throw: true}] {
+			continue
+		}
+		gw := gw6
+		if p.Addr().Is4() {
+			gw = gw4
+		}
+		want[policyRoute{dst: p, gateway: gw}] = true
+	}
+	r.version, r.want = version, want
+	c, err := r.reconcile()
+	return c.Applied, err
+}
+
+// Close releases all owned items and the namespace-bound socket.
+func (r *Router) Close() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fd <= 0 {
+		return nil
+	}
+	errs := []error{r.w.close()}
+	for k := range r.rules {
+		errs = append(errs, r.shared.release(r.fd, k))
+	}
+	for p := range r.owned {
+		errs = append(errs, removed(r.route(unix.RTM_DELROUTE, p.dst, p.gateway, p.throw)))
+	}
+	r.rules = nil
+	r.owned = nil
+	errs = append(errs, unix.Close(r.fd))
+	r.fd = 0
+	return errors.Join(errs...)
+}
+
+// ruleKeys are the rules of family fam: the main table without its
+// default routes (left out with tunnelLocal), then the intercept table
+// for unmarked packets.
+func routerRules(c tunx.RouteConfig, fam uint8) []ruleKey {
+	in := ruleKey{fam: fam, prio: c.PriorityBase + prioIntercept, table: c.Table, mark: c.Mark.Value, mask: c.Mark.Mask, invert: true}
+	if c.TunnelLocal {
+		return []ruleKey{in}
+	}
+	return []ruleKey{{fam: fam, prio: c.PriorityBase + prioSuppress, table: unix.RT_TABLE_MAIN, suppress: true}, in}
+}
+
+// route adds or deletes a route of the table: a throw route, via gw on
+// the interface (on link), or a device route of the interface.
+func (r *Router) route(typ uint16, dst netip.Prefix, gw netip.Addr, throw bool) error {
+	m := unix.RtMsg{Family: family(dst.Addr()), Dst_len: uint8(dst.Bits()), Table: unix.RT_TABLE_UNSPEC,
+		Protocol: unix.RTPROT_STATIC, Scope: unix.RT_SCOPE_UNIVERSE, Type: unix.RTN_UNICAST}
+	var attrs []byte
+	if dst.Bits() > 0 {
+		attrs = attr(attrs, unix.RTA_DST, dst.Addr().AsSlice())
+	}
+	attrs = attrU32(attrs, unix.RTA_TABLE, r.cfg.Table)
+	switch {
+	case throw:
+		m.Type = unix.RTN_THROW
+	case gw.IsValid():
+		m.Flags = rtnhOnlink
+		attrs = attrU32(attrs, unix.RTA_OIF, uint32(r.index))
+		attrs = attr(attrs, unix.RTA_GATEWAY, gw.AsSlice())
+	default:
+		m.Scope = unix.RT_SCOPE_LINK
+		attrs = attrU32(attrs, unix.RTA_OIF, uint32(r.index))
+	}
+	flags := uint16(unix.NLM_F_ACK)
+	if typ == unix.RTM_NEWROUTE {
+		flags |= unix.NLM_F_CREATE | unix.NLM_F_EXCL
+	}
+	return requestOn(r.fd, typ, flags, msgBytes(&m), attrs)
+}
+
+// Routes reads the router's table and the main table back: via and throw
+// routes of its own that are gone are installed again, as are its rules.
+// Specific routes of other interfaces in the main table that overlap a via range
+// (not a default route) are reported as Local.
+func (r *Router) Routes() (tunx.RouteCheck, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fd <= 0 {
+		return tunx.RouteCheck{}, net.ErrClosed
+	}
+	return r.reconcile()
+}
+
+func (r *Router) reconcile() (tunx.RouteCheck, error) {
+	c := tunx.RouteCheck{Version: r.version}
+	err4 := r.reconcileFamily(unix.AF_INET, &c)
+	err6 := r.reconcileFamily(unix.AF_INET6, &c)
+	if err4 == nil {
+		c.Applied.V4 = r.version
+	}
+	if err6 == nil {
+		c.Applied.V6 = r.version
+	}
+	slices.SortFunc(c.Restored, netip.Prefix.Compare)
+	slices.SortFunc(c.Local, netip.Prefix.Compare)
+	return c, errors.Join(err4, err6)
+}
+
+func (r *Router) snapshot(fam uint8) (policySnapshot, error) {
+	rs, err := dumpRoutes(r.fd, fam)
+	if err != nil {
+		return policySnapshot{}, err
+	}
+	s := policySnapshot{routes: map[policyRoute]bool{}}
+	for _, e := range rs {
+		switch {
+		case e.table == unix.RT_TABLE_MAIN && e.typ == unix.RTN_UNICAST && e.dst.Bits() > 0 && e.oif != r.index:
+			s.local = append(s.local, e.dst)
+		case e.table == r.cfg.Table && e.protocol == unix.RTPROT_STATIC:
+			if e.typ == unix.RTN_THROW || e.typ == unix.RTN_UNICAST && e.oif == r.index {
+				s.routes[policyRoute{dst: e.dst, gateway: e.gateway, throw: e.typ == unix.RTN_THROW}] = true
+			}
+		}
+	}
+	return s, nil
+}
+
+func (r *Router) reconcileFamily(fam uint8, c *tunx.RouteCheck) error {
+	ops := policyOps{
+		read: func() (policySnapshot, error) { return r.snapshot(fam) },
+		change: func(p policyRoute, add bool) error {
+			typ := uint16(unix.RTM_DELROUTE)
+			if add {
+				typ = unix.RTM_NEWROUTE
+			}
+			return r.route(typ, p.dst, p.gateway, p.throw)
+		},
+	}
+	err := r.apply(fam == unix.AF_INET, ops, c)
+	used := false
+	for p := range r.want {
+		if family(p.dst.Addr()) == fam {
+			used = true
+			break
+		}
+	}
+	return errors.Join(err, r.applyRules(fam, used, c))
+}
+
+func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
+	have, readErr := policyRules(r.fd, fam)
+	if readErr != nil {
+		return readErr
+	}
+	var errs []error
+	keys := routerRules(r.cfg, fam)
+	changed := false
+	for _, k := range keys {
+		switch {
+		case used && !r.rules[k]:
+			changed = true
+			if err := r.shared.acquire(r.fd, k); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			r.rules[k] = true
+		case used && !have[k]:
+			changed = true
+			err := k.request(r.fd, unix.RTM_NEWRULE)
+			if err == nil {
+				c.Rules = true
+			} else if !errors.Is(err, unix.EEXIST) {
+				errs = append(errs, err)
+			}
+		case !used && r.rules[k]:
+			if err := r.shared.release(r.fd, k); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			delete(r.rules, k)
+		}
+	}
+	if used && changed {
+		found, err := policyRules(r.fd, fam)
+		if err != nil {
+			return errors.Join(errors.Join(errs...), err)
+		}
+		for _, k := range keys {
+			if !found[k] {
+				errs = append(errs, errors.New("tunx: routing rule missing after application"))
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func policyRules(fd int, fam uint8) (map[ruleKey]bool, error) {
+	have := map[ruleKey]bool{}
+	err := walkDump(fd, unix.RTM_GETRULE, unix.RTM_NEWRULE, fam, 4, func(b []byte) {
+		ri, ok := parseRule(b)
+		if ok {
+			have[ri] = true
+		}
+	})
+	return have, err
+}
+
+// Watch follows removals and replacements affecting the policy or its
+// overlap with main-table routes. It checks
+// (Routes) once they settle, handing each check to report, until ctx
+// ends or the router is closed. Routes removed with a link
+// going down are not reported by the kernel: the caller still checks
+// after a change of the host's network. Run it once.
+func (r *Router) Watch(ctx context.Context, report func(tunx.RouteCheck, error)) {
+	r.watchOnce.Do(func() { r.w.run(ctx, routerKept{r, report}) })
+}
+
+type routerKept struct {
+	r      *Router
+	report func(tunx.RouteCheck, error)
+}
+
+func (k routerKept) changed(typ uint16, b []byte) bool {
+	if typ == unix.RTM_DELRULE {
+		p, ok := rulePrio(b)
+		return ok && (p == k.r.cfg.PriorityBase+prioSuppress || p == k.r.cfg.PriorityBase+prioIntercept)
+	}
+	e, ok := parseRoute(b)
+	if !ok {
+		return false
+	}
+	r := k.r
+	if typ == unix.RTM_DELROUTE && e.table == r.cfg.Table {
+		return true
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for want := range r.want {
+		switch {
+		case e.table == unix.RT_TABLE_MAIN && e.oif != r.index && e.typ == unix.RTN_UNICAST && e.dst.Bits() > 0:
+			if !want.throw && want.dst.Bits() > 0 && want.dst.Overlaps(e.dst) {
+				return true
+			}
+		case e.table == r.cfg.Table && e.dst == want.dst:
+			// Replacements may only generate RTM_NEWROUTE. Ignore the
+			// matching notifications generated by our own installations.
+			return e.protocol != unix.RTPROT_STATIC || (want.throw && e.typ != unix.RTN_THROW) ||
+				(!want.throw && (e.typ != unix.RTN_UNICAST || e.oif != r.index || e.gateway != want.gateway))
+		}
+	}
+	return false
+}
+
+func (k routerKept) check() {
+	c, err := k.r.Routes()
+	if errors.Is(err, net.ErrClosed) {
+		return
+	}
+	k.report(c, err)
+}
+
+// routeEntry is one route of a dump.
+type routeEntry struct {
+	dst           netip.Prefix
+	gateway       netip.Addr
+	oif           int
+	table         uint32
+	typ, protocol uint8
+}
+
+// dumpRoutes reads every route of family fam (all tables).
+func dumpRoutes(fd int, fam uint8) ([]routeEntry, error) {
+	var out []routeEntry
+	if err := walkDump(fd, unix.RTM_GETROUTE, unix.RTM_NEWROUTE, fam, 2, func(b []byte) {
+		if e, ok := parseRoute(b); ok {
+			out = append(out, e)
+		}
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// parseRoute reads an RTM_NEWROUTE body: struct rtmsg and its attributes.
+func parseRoute(b []byte) (routeEntry, bool) {
+	if len(b) < unix.SizeofRtMsg {
+		return routeEntry{}, false
+	}
+	e := routeEntry{table: uint32(b[4]), typ: b[7], protocol: b[5]}
+	fam, bits := b[0], int(b[1])
+	var dst netip.Addr
+	for a := b[unix.SizeofRtMsg:]; len(a) >= 4; {
+		l := int(ne.Uint16(a[0:2]))
+		if l < 4 || l > len(a) {
+			break
+		}
+		v := a[4:l]
+		switch ne.Uint16(a[2:4]) {
+		case unix.RTA_DST:
+			dst, _ = netip.AddrFromSlice(v)
+		case unix.RTA_TABLE:
+			if len(v) >= 4 {
+				e.table = ne.Uint32(v)
+			}
+		case unix.RTA_GATEWAY:
+			e.gateway, _ = netip.AddrFromSlice(v)
+		case unix.RTA_VIA:
+			// struct rtvia has the gateway family before its address.
+			if len(v) < 2 {
+				return routeEntry{}, false
+			}
+			via, ok := netip.AddrFromSlice(v[2:])
+			if !ok || uint16(family(via)) != ne.Uint16(v[:2]) {
+				return routeEntry{}, false
+			}
+			e.gateway = via
+		case unix.RTA_OIF:
+			if len(v) >= 4 {
+				e.oif = int(ne.Uint32(v))
+			}
+		}
+		a = a[min((l+3)&^3, len(a)):]
+	}
+	if !dst.IsValid() {
+		dst = netip.IPv4Unspecified()
+		if fam == unix.AF_INET6 {
+			dst = netip.IPv6Unspecified()
+		}
+	}
+	p, err := dst.Prefix(bits)
+	if err != nil {
+		return routeEntry{}, false
+	}
+	e.dst = p
+	return e, true
+}

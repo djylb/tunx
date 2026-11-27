@@ -1,0 +1,110 @@
+package rtnl
+
+import (
+	"errors"
+	"fmt"
+	"net/netip"
+	"slices"
+
+	"github.com/djylb/tunx"
+)
+
+// A policy route's identity includes its gateway. The router supplies
+// snapshots already scoped to its table and egress interface.
+type policyRoute struct {
+	dst     netip.Prefix
+	gateway netip.Addr
+	throw   bool
+}
+
+type policyState struct {
+	want, owned map[policyRoute]bool
+}
+
+type policySnapshot struct {
+	routes map[policyRoute]bool
+	local  []netip.Prefix
+}
+
+type policyOps struct {
+	read   func() (policySnapshot, error)
+	change func(p policyRoute, add bool) error
+}
+
+// apply reconciles one family. Remember a successful write immediately;
+// release its ownership only after a snapshot shows that entry is gone.
+func (s policyState) apply(v4 bool, ops policyOps, check *tunx.RouteCheck) error {
+	before, readErr := ops.read()
+	if readErr != nil {
+		return readErr
+	}
+	var errs []error
+	var installed []policyRoute
+	changed := false
+	for p := range s.owned {
+		if p.dst.Addr().Is4() != v4 {
+			continue
+		}
+		switch {
+		case !before.routes[p]:
+			delete(s.owned, p)
+		case !s.want[p]:
+			changed = true
+			if err := ops.change(p, false); err != nil {
+				errs = append(errs, fmt.Errorf("tunx: remove %s: %w", p.dst, err))
+			}
+		}
+	}
+	for p := range s.want {
+		if p.dst.Addr().Is4() != v4 || s.owned[p] {
+			continue
+		}
+		changed = true
+		if err := ops.change(p, true); err != nil {
+			errs = append(errs, fmt.Errorf("tunx: install %s: %w", p.dst, err))
+			continue
+		}
+		s.owned[p] = true
+		installed = append(installed, p)
+	}
+	after := before
+	if changed {
+		var err error
+		after, err = ops.read()
+		if err != nil {
+			return errors.Join(errors.Join(errs...), err)
+		}
+	}
+	for p := range s.owned {
+		if p.dst.Addr().Is4() != v4 {
+			continue
+		}
+		if !after.routes[p] {
+			delete(s.owned, p)
+		} else if !s.want[p] {
+			errs = append(errs, fmt.Errorf("tunx: route %s still present after removal", p.dst))
+		}
+	}
+	for _, p := range installed {
+		if after.routes[p] {
+			check.Restored = append(check.Restored, p.dst)
+		}
+	}
+	for p := range s.want {
+		if p.dst.Addr().Is4() != v4 {
+			continue
+		}
+		if !s.owned[p] {
+			errs = append(errs, fmt.Errorf("tunx: missing route %s via %s", p.dst, p.gateway))
+		}
+		if p.throw || p.dst.Bits() == 0 {
+			continue
+		}
+		for _, l := range after.local {
+			if p.dst.Overlaps(l) && !slices.Contains(check.Local, l) {
+				check.Local = append(check.Local, l)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}

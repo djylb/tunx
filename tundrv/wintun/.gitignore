@@ -1,0 +1,4 @@
+# The signed wintun.dll builds and the Wintun licence are placed here by
+# scripts/fetch-wintun.sh for Windows release builds; never committed.
+*/wintun.dll
+LICENSE-wintun.txt

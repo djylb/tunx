@@ -1,0 +1,115 @@
+name: Go
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'releases/*'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, go ${{ matrix.go }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest, windows-latest ]
+        go: [ go.mod, stable ]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        if: matrix.go == 'go.mod'
+        # These v7 inputs are defined in the action manifest.
+        # noinspection UndefinedParamsPresent
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-go@v7
+        if: matrix.go != 'go.mod'
+        # These v7 inputs are defined in the action manifest.
+        # noinspection UndefinedParamsPresent
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: go test -race -count=1 -timeout=120s ./...
+      - name: exercise Linux drivers in private network namespaces
+        if: runner.os == 'Linux'
+        run: |
+          for pkg in l2drv rtnl tundrv; do
+            go test -race -c -o "$RUNNER_TEMP/$pkg.test" "./$pkg"
+            sudo unshare --net "$RUNNER_TEMP/$pkg.test" -test.v -test.timeout=90s
+          done
+
+  cross-vet:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        # These v7 inputs are defined in the action manifest.
+        # noinspection UndefinedParamsPresent
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: go vet and test build for every target
+        shell: bash
+        run: |
+          for target in linux/amd64 linux/arm64 windows/386 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+            export GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0
+            go vet ./...
+            go test -c -o /dev/null ./...
+          done
+
+  gofmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        # These v7 inputs are defined in the action manifest.
+        # noinspection UndefinedParamsPresent
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: gofmt -l
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+  lint:
+    name: lint (${{ matrix.goos }})
+    strategy:
+      fail-fast: false
+      matrix:
+        goos: [ linux, windows, darwin ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        # These v7 inputs are defined in the action manifest.
+        # noinspection UndefinedParamsPresent
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: install the tools for the runner
+        # Installed before GOOS is set, so that they run here; the checks then
+        # analyze the code as built for each target.
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
+          go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: staticcheck
+        run: staticcheck -checks all ./...
+        env:
+          GOOS: ${{ matrix.goos }}
+      - name: golangci-lint
+        run: golangci-lint run --allow-parallel-runners ./...
+        env:
+          GOOS: ${{ matrix.goos }}

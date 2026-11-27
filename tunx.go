@@ -1,0 +1,306 @@
+// Package tunx defines interfaces for packet and frame devices, LAN ports,
+// versioned address and route plans, and routing policy.
+package tunx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/netip"
+)
+
+// Layer is what a Device carries.
+type Layer uint8
+
+// Device layers: IP packets and Ethernet frames.
+const (
+	L3 Layer = 3
+	L2 Layer = 2
+)
+
+// Device provides packet I/O on a virtual network interface. Read and Write move one
+// packet (L3) or frame (L2); Read may be called by one goroutine and
+// Write by another at once; Close ends a blocked Read.
+type Device interface {
+	Read(b []byte) (int, error)
+	Write(b []byte) (int, error)
+	// MTU reads the current interface MTU, or returns 0 if it cannot be read.
+	MTU() int
+	Close() error
+	Layer() Layer
+	// MAC is the hardware address of an L2 device; nil for L3.
+	MAC() net.HardwareAddr
+}
+
+// Configurable is a device whose addresses and routes the program owns
+// (an interface its driver created): Configure sets exactly addrs and
+// routes on that interface and nothing else. A device handed in by a
+// platform is not Configurable: the platform applies them.
+type Configurable interface {
+	Configure(version uint64, addrs, routes []netip.Prefix) (Applied, error)
+}
+
+// RouteOwner identifies a particular live host interface and the address
+// and main-table route entries it owns. A platform-supplied device can
+// implement the same contract as the built-in drivers.
+type RouteOwner interface {
+	Index() int
+	OwnedRoutes() (addrs, routes []netip.Prefix)
+}
+
+// ForwardingProbe reads the effective forwarding switch of one family.
+// A forwarding device includes its own adapter's setting when it is independent
+// of the host switch.
+type ForwardingProbe interface {
+	Forwarding(ipv6 bool) (bool, error)
+}
+
+// Applied is the version read back for each family. A zero means that
+// some requested change of that family could not be verified. Even an
+// empty plan must verify deletion of previously owned items.
+type Applied struct{ V4, V6 uint64 }
+
+// ErrStaleVersion reports an application older than the latest request.
+// Nonzero versions increase per device or router; a retry uses its original version.
+var ErrStaleVersion = errors.New("tunx: stale configuration version")
+
+// TunConfig asks a driver for an L3 device.
+type TunConfig struct {
+	// Name is the interface name; a %d in it is numbered by the driver
+	// (darwin names every utun itself).
+	Name string
+	MTU  int
+	// Forward marks a device the host forwards between it and its other
+	// interfaces. A driver whose system switches forwarding per
+	// interface (Windows) turns it on for this interface only, and only
+	// for the address families the host already forwards; it never
+	// changes another interface.
+	Forward bool
+}
+
+// TapConfig asks a driver for an L2 device of its own (a TAP).
+type TapConfig struct {
+	// Static disables kernel address and router autoconfiguration on this TAP.
+	Static bool
+	// Name is the interface name, like TunConfig.Name.
+	Name string
+	MTU  int
+	MAC  net.HardwareAddr
+}
+
+// Attach is the kind of an Attacher.
+type Attach string
+
+// Attachment kinds.
+const (
+	// AttachBridge joins one shared TAP to an existing bridge.
+	AttachBridge Attach = "bridge"
+	// AttachMACVLAN creates a sub-interface per MAC on a parent.
+	AttachMACVLAN Attach = "macvlan"
+)
+
+// Attacher connects L2 ports to the local network. Detect reports
+// whether it works here. MTU is the LAN end's MTU (the bridge's or the
+// parent's current value). Open opens the port of one MAC: a Shared
+// attacher (bridge) returns its one TAP for every MAC, which stays open
+// until Close; a per-MAC attacher (macvlan) creates a sub-interface whose
+// MAC is mac, removed when that device is closed. Close releases
+// everything it created.
+type Attacher interface {
+	Kind() Attach
+	Detect() error
+	MTU() (int, error)
+	Shared() bool
+	Open(mac net.HardwareAddr) (Device, error)
+	Close() error
+}
+
+// Caps is what a driver can do on this host, each with the reasons it
+// cannot (what the user can do about it) when it cannot.
+type Caps struct {
+	// WhyTUN and WhyTAP say why TUN or TAP is false.
+	WhyTUN, WhyTAP []string
+	// Attach are the attachments that work here; WhyAttach why the
+	// others do not, AttachWarn caveats of working ones (a wireless
+	// macvlan parent).
+	Attach     []Attach
+	WhyAttach  []string
+	AttachWarn []string
+	// NoFwd4 and NoFwd6 say why the host does not forward that address
+	// family ("": it does); set by a driver with TUN.
+	NoFwd4, NoFwd6 string
+	// TUN: L3 devices can be opened; TAP: L2 devices of the driver's
+	// own can be opened.
+	TUN, TAP bool
+}
+
+// Uplink is a raw neighbor proxy port bound to a named Ethernet LAN,
+// its interface identity and one on-link address pool. Check verifies all
+// three against the current system state. Close unblocks Read and Write.
+type Uplink interface {
+	Device
+	Name() string
+	Index() int
+	Check() error
+}
+
+// LANRouteChecker is an L3 device that can verify symmetric forwarding
+// in its bound network namespace. The outbound lookup must select the
+// named LAN with this index for traffic from the given VIP. Traffic from
+// the LAN address to that VIP must return to this device.
+type LANRouteChecker interface {
+	Index() int
+	CheckLANRoutes(name string, index int, vip, target netip.Addr) error
+}
+
+// Driver describes a platform driver. Assert its optional opening capabilities as needed.
+type Driver interface {
+	Name() string
+	Detect() Caps
+}
+
+// TUNOpener creates layer 3 devices.
+type TUNOpener interface {
+	OpenTUN(c TunConfig) (Device, error)
+}
+
+// TAPOpener creates layer 2 devices.
+type TAPOpener interface {
+	OpenTAP(c TapConfig) (Device, error)
+}
+
+// Attachers supplies the configured LAN attachments.
+type Attachers interface {
+	Attachers(iface string) []Attacher
+}
+
+// UplinkOpener opens a neighbor proxy port on an existing on-link interface.
+type UplinkOpener interface {
+	OpenUplink(pool netip.Prefix, iface string) (Uplink, error)
+}
+
+// ErrNoDriver is returned when no driver serves the request.
+var ErrNoDriver = errors.New("tunx: no packet driver for this platform")
+
+// ErrProxyOffLink identifies a routed pool or a non-Ethernet interface
+// where on-link ARP or ND proxying does not apply.
+var ErrProxyOffLink = errors.New("tunx: neighbor proxy not applicable")
+
+// Router installs the routing policy of one interface the program
+// created: ranges routed out the interface while the program's own
+// (marked) sockets keep the host's routes. On Linux it is a routing table
+// of its own and two rules per family that skip marked sockets. It is
+// opened per device and closed with it; Close removes everything it
+// installed.
+type Router interface {
+	// Set replaces the installed policy: via ranges go out the interface
+	// (through gw4/gw6 for their family when valid, else as device
+	// routes), throw ranges fall back to the host's routes.
+	Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (Applied, error)
+	// Routes reads the installed policy back from the system, installs
+	// again what someone else removed, and reports it with the host's
+	// specific main-table routes that overlap a via range. The
+	// caller runs it after a change of the host's network.
+	Routes() (RouteCheck, error)
+	// Watch follows changes affecting the installed policy as the platform
+	// reports them and runs Routes once they settle, handing each check
+	// to report, until ctx ends or the router is closed. It
+	// returns at once where the platform reports no such events; the
+	// check after a change of the host's network stays the caller's.
+	Watch(ctx context.Context, report func(RouteCheck, error))
+	Close() error
+}
+
+// RouteCheck is what Router.Routes found.
+type RouteCheck struct {
+	// Version identifies the desired plan at the time of the check.
+	Version uint64
+	Applied Applied
+	// Restored are the installed ranges that were missing (removed from
+	// outside) and are installed again.
+	Restored []netip.Prefix
+	// Local are specific main-table routes of other interfaces
+	// overlapping a via range other than a default
+	// route: they keep the host's route, so their addresses are not
+	// routed out the interface.
+	Local []netip.Prefix
+	// Rules: the policy's rules were missing and are installed again.
+	Rules bool
+}
+
+// Mark is the firewall mark of the program's own sockets as a routing
+// policy matches it: a packet is the program's when its mark & Mask ==
+// Value. The program sets Value on its sockets (SO_MARK); Mask keeps the
+// bits other software sets on the same packets out of the match.
+type Mark struct{ Value, Mask uint32 }
+
+// RoutePriorityCount is the number of consecutive priorities reserved by a policy.
+const RoutePriorityCount = 16
+
+// RouteConfig describes one policy in a network namespace. Reserve disjoint
+// tables and priority bands for independently managed policies.
+type RouteConfig struct {
+	Table, BlockTable uint32
+	PriorityBase      uint32
+	Mark              Mark
+	TunnelLocal       bool
+	// Report receives guard repairs and errors. It may be nil.
+	Report func(restored int, err error)
+}
+
+// Validate checks the configuration before a claim or any kernel change.
+func (c RouteConfig) Validate() error {
+	for _, t := range [...]uint32{c.Table, c.BlockTable} {
+		switch t {
+		case 0, 253, 254, 255:
+			return fmt.Errorf("tunx: reserved routing table %d", t)
+		}
+	}
+	if c.Table == c.BlockTable {
+		return errors.New("tunx: routing tables must differ")
+	}
+	if c.PriorityBase == 0 || c.PriorityBase > math.MaxUint32-(RoutePriorityCount-1) {
+		return errors.New("tunx: invalid priority band")
+	}
+	if c.Mark.Mask == 0 || c.Mark.Value&^c.Mark.Mask != 0 {
+		return errors.New("tunx: invalid firewall mark or mask")
+	}
+	return nil
+}
+
+// RouterFunc opens the Router of the interface named name.
+type RouterFunc func(name string) (Router, error)
+
+// Guard is an open exit guard beside the routing policy: DNS
+// (port 53) of the program's unmarked sockets captured into the policy's
+// table; with the kill switch, unreachable routes for what the table no
+// longer routes.
+type Guard interface {
+	// SetBlock turns the kill switch on or off while the DNS capture
+	// stays in place (make before break). A failure leaves the
+	// guard as it was.
+	SetBlock(on bool) error
+	// Close removes everything the guard installed.
+	Close() error
+}
+
+// GuardFunc opens the exit guard, with the kill switch when block.
+type GuardFunc func(block bool) (Guard, error)
+
+// ClaimFunc takes the host claim of the program's routing policy and
+// removes what an earlier run left; nothing of the policy is
+// installed before it. release ends the claim.
+type ClaimFunc func() (release func(), err error)
+
+// RandomMAC generates the locally administered unicast identity used by packet endpoints.
+func RandomMAC(rand io.Reader) (net.HardwareAddr, error) {
+	mac := make(net.HardwareAddr, 6)
+	if _, err := io.ReadFull(rand, mac); err != nil {
+		return nil, err
+	}
+	mac[0] = 0xfe
+	return mac, nil
+}
