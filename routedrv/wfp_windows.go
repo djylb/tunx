@@ -50,6 +50,7 @@ var (
 	appID          = guid("d78e1e87-8644-4ea5-9437-d809ecefc971")
 	connect4       = guid("c38d57d1-05a7-4c33-904f-7fbceee60e82")
 	connect6       = guid("4a72393b-319f-44bc-84c3-ba54dcb3b6b4")
+	connectLayers  = [...]windows.GUID{connect4, connect6}
 	localInterface = guid("4cd62a49-59c3-4969-b7f3-bda5d32890a4")
 	remoteAddress  = guid("b235ae9a-1d64-49b8-a44c-5ff3d9095045")
 	remotePort     = guid("c35a604d-d22b-4e1a-91b4-68f674ee674b")
@@ -203,7 +204,7 @@ func (f *firewall) intact(p *policy) (bool, error) {
 
 type enumTemplate struct {
 	provider *windows.GUID
-	_        windows.GUID
+	layer    windows.GUID
 	_, flags uint32
 	_        uintptr
 	_        uint32
@@ -212,8 +213,20 @@ type enumTemplate struct {
 	_        uintptr
 }
 
-func removeFilters(h uintptr, keys wfpKeys) (count int, err error) {
-	template := enumTemplate{provider: &keys.Provider, flags: 16, mask: 0xffffffff} // INCLUDE_DISABLED
+func removeFilters(h uintptr, keys wfpKeys) (int, error) {
+	var count int
+	for _, layer := range connectLayers {
+		n, err := removeLayerFilters(h, keys, layer)
+		count += n
+		if err != nil {
+			return count, err
+		}
+	}
+	return count, nil
+}
+
+func removeLayerFilters(h uintptr, keys wfpKeys, layer windows.GUID) (count int, err error) {
+	template := enumTemplate{provider: &keys.Provider, layer: layer, flags: 16, mask: 0xffffffff} // INCLUDE_DISABLED
 	var e windows.Handle
 	code, _, _ := enumCreate.Call(h, uintptr(winip.Pointer(&template)), uintptr(winip.Pointer(&e)))
 	if code == uintptr(windows.FWP_E_PROVIDER_NOT_FOUND) {
@@ -340,7 +353,7 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 		defer func() { _, _, _ = freeWFP.Call(uintptr(winip.Pointer(&app))) }()
 	}
 	var ids []uint64
-	for _, layer := range []windows.GUID{connect4, connect6} {
+	for _, layer := range connectLayers {
 		add := func(permit bool, conds ...condition) error {
 			action, weight := uint32(fwpBlock), uintptr(0)
 			if permit {

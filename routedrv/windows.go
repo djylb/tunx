@@ -61,6 +61,8 @@ func interfaceID(name string) (uint64, error) {
 	return luid, winStatus(indexToLUID.Name, code)
 }
 
+const unicastIF = 31 // IP_UNICAST_IF and IPV6_UNICAST_IF in ws2ipdef.h
+
 func bindSocket(_ tunx.RouteConfig, network string, index int, conn syscall.RawConn) error {
 	if index <= 0 || uint64(index) > 0xffffffff {
 		return fmt.Errorf("tunx: invalid physical uplink index %d: %w", index, windows.WSAEINVAL)
@@ -69,12 +71,11 @@ func bindSocket(_ tunx.RouteConfig, network string, index int, conn syscall.RawC
 	if err != nil {
 		return err
 	}
-	// Both UNICAST_IF options are 31 in ws2ipdef.h. IPv4 takes a
-	// network-order DWORD while IPv6 takes a host-order index.
+	// IPv4 takes a network-order DWORD while IPv6 takes a host-order index.
 	err = socketOption(conn, func(fd uintptr) error {
 		h := windows.Handle(fd)
 		if !v4 {
-			if e := windows.SetsockoptInt(h, windows.IPPROTO_IPV6, 31, index); e != nil {
+			if e := windows.SetsockoptInt(h, windows.IPPROTO_IPV6, unicastIF, index); e != nil {
 				return e
 			}
 			only, e := windows.GetsockoptInt(h, windows.IPPROTO_IPV6, windows.IPV6_V6ONLY)
@@ -82,7 +83,7 @@ func bindSocket(_ tunx.RouteConfig, network string, index int, conn syscall.RawC
 				return e
 			}
 		}
-		return windows.SetsockoptInt(h, windows.IPPROTO_IP, 31, int(bits.ReverseBytes32(uint32(index))))
+		return windows.SetsockoptInt(h, windows.IPPROTO_IP, unicastIF, int(bits.ReverseBytes32(uint32(index))))
 	})
 	if err != nil {
 		return fmt.Errorf("tunx: bind %s socket to uplink index %d: %w", network, index, err)

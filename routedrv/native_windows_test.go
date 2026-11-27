@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/bits"
 	"net"
 	"net/netip"
 	"os"
@@ -27,6 +26,9 @@ func addressNotifications(*testing.T) func() { return nil }
 func TestWFPLayouts(t *testing.T) {
 	if unsafe.Sizeof(wfpFilter{}) != 200 || unsafe.Offsetof(wfpFilter{}.context) != 152 || unsafe.Sizeof(condition{}) != 40 || unsafe.Sizeof(sublayer{}) != 72 || unsafe.Sizeof(provider{}) != 64 {
 		t.Fatal("WFP layout does not match the 64-bit Windows SDK")
+	}
+	if unsafe.Sizeof(enumTemplate{}) != 72 || unsafe.Offsetof(enumTemplate{}.layer) != 8 || unsafe.Offsetof(enumTemplate{}.mask) != 56 {
+		t.Fatal("FWPM_FILTER_ENUM_TEMPLATE0 layout does not match the 64-bit Windows SDK")
 	}
 }
 
@@ -100,10 +102,11 @@ func guardRemoval(t *testing.T, g tunx.Guard) func() {
 
 func boundIndex(fd uintptr, v4 bool) (int, error) {
 	if v4 {
-		n, e := windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, 31)
-		return int(bits.ReverseBytes32(uint32(n))), e
+		// Winsock takes IP_UNICAST_IF in network order on set, but
+		// returns the interface index in host order on get.
+		return windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IP, unicastIF)
 	}
-	return windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, 31)
+	return windows.GetsockoptInt(windows.Handle(fd), windows.IPPROTO_IPV6, unicastIF)
 }
 
 func checkHostSettings(t *testing.T, link uint64) func(bool) {
@@ -255,8 +258,11 @@ func TestDualStackUplink(t *testing.T) {
 			return socketOption(raw, func(fd uintptr) error {
 				for _, v4 := range []bool{true, false} {
 					index, e := boundIndex(fd, v4)
-					if e != nil || index != link.Index {
-						return fmt.Errorf("IPv4=%t uplink %d: %w", v4, index, e)
+					if e != nil {
+						return e
+					}
+					if index != link.Index {
+						return fmt.Errorf("IPv4=%t uplink %d, want %d", v4, index, link.Index)
 					}
 				}
 				return nil

@@ -156,10 +156,8 @@ func check(errs *[2]error, wanted, owned []netip.Prefix, observed map[netip.Pref
 	}
 }
 
-// OnLink is routes plus the on-link prefix of every address shorter than
-// a host prefix, deduplicated, for systems that do not derive that route
-// from the address themselves (a point-to-point utun): the result is what
-// Linux and Windows end up with for the same addresses and routes.
+// OnLink adds the connected prefixes of addrs to routes without duplicating
+// entries. Pass only addresses whose prefix the kernel does not install.
 func OnLink(addrs, routes []netip.Prefix) []netip.Prefix {
 	out := slices.Clone(routes)
 	for _, a := range addrs {

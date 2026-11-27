@@ -10,6 +10,7 @@ import (
 	"slices"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
@@ -78,15 +79,25 @@ func TestNativeTUNRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = unix.Close(routeFD) }()
-	if err := unix.SetsockoptTimeval(routeFD, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 5}); err != nil {
+	if err := unix.SetNonblock(routeFD, true); err != nil {
+		_ = unix.Close(routeFD)
 		t.Fatal(err)
 	}
-	a4, a6, r4, r6, cf := configureDualStack(t, pd, x, func() error {
+	changes := os.NewFile(uintptr(routeFD), "route notifications")
+	defer func() { _ = changes.Close() }()
+	waitForChange := func() error {
 		var msg [2048]byte
-		_, err := unix.Read(routeFD, msg[:])
+		_, err := changes.Read(msg[:])
 		return err
-	})
+	}
+	// Bound the whole DAD wait even when unrelated route messages keep arriving.
+	if err := changes.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	a4, a6, r4, r6, cf := configureDualStack(t, pd, x, waitForChange)
+	if _, owned := x.OwnedRoutes(); slices.Contains(owned, a6.Masked()) {
+		t.Fatalf("claimed kernel-managed IPv6 prefix %s", a6.Masked())
+	}
 	as, err := ifi.Addrs()
 	if err != nil {
 		t.Fatal(err)
@@ -125,8 +136,17 @@ func TestNativeTUNRoot(t *testing.T) {
 	if _, err := cf.Configure(2, []netip.Prefix{a4}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if routedVia(t, r4, ifi.Index) || routedVia(t, r6, ifi.Index) || routedVia(t, a6.Masked(), ifi.Index) {
+	if routedVia(t, r4, ifi.Index) || routedVia(t, r6, ifi.Index) {
 		t.Fatal("removed routes still present")
+	}
+	// The kernel expires the connected prefix after its last address is removed.
+	if err := changes.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for routedVia(t, a6.Masked(), ifi.Index) {
+		if err := waitForChange(); err != nil {
+			t.Fatalf("waiting for removal of %s on %s: %v", a6.Masked(), x.name, err)
+		}
 	}
 	if got, err := cf.Configure(3, nil, nil); err != nil || got != (tunx.Applied{V4: 3, V6: 3}) {
 		t.Fatalf("clear plan: %+v, %v", got, err)

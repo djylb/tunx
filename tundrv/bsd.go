@@ -67,14 +67,12 @@ func (p *platform) init(x *dev, _ tunx.TunConfig) error {
 
 // configure applies the versioned address and route plan to this interface.
 func (p *platform) configure(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
-	// FreeBSD and OpenBSD install connected IPv6 prefixes themselves.
-	onLink := addrs
-	if runtime.GOOS != "darwin" {
-		onLink = nil
-		for _, a := range addrs {
-			if a.Addr().Is4() {
-				onLink = append(onLink, a)
-			}
+	// Adding an IPv6 alias installs its connected prefix in the kernel.
+	// Point-to-point IPv4 addresses need an explicit network route.
+	var onLink []netip.Prefix
+	for _, a := range addrs {
+		if a.Addr().Is4() {
+			onLink = append(onLink, a)
 		}
 	}
 	return p.plan.Set(bsdOps{p: p}, version, addrs, ifplan.OnLink(onLink, routes))
