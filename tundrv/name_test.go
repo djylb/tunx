@@ -1,8 +1,6 @@
 package tundrv
 
 import (
-	"errors"
-	"io"
 	"testing"
 
 	"github.com/djylb/tunx"
@@ -33,14 +31,8 @@ func TestStableGUID(t *testing.T) {
 	}
 }
 
-func TestReadShortBufferAndMTULimits(t *testing.T) {
-	d := &dev{bufs: [][]byte{make([]byte, offset+10), make([]byte, offset+1)}, sizes: []int{10, 1}, n: 2}
-	if n, err := d.Read(make([]byte, 9)); n != 0 || !errors.Is(err, io.ErrShortBuffer) {
-		t.Fatalf("short read %d, %v", n, err)
-	}
-	if n, err := d.Read(make([]byte, 1)); n != 1 || err != nil {
-		t.Fatalf("next packet %d, %v", n, err)
-	}
+func TestMTULimits(t *testing.T) {
+	d := new(dev)
 	for _, mtu := range []int{-1, 0, 575, 65536} {
 		if _, err := new(Driver).OpenTUN(tunx.TunConfig{MTU: mtu}); err == nil {
 			t.Fatalf("opened MTU %d", mtu)

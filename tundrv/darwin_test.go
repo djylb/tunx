@@ -3,17 +3,10 @@
 package tundrv
 
 import (
-	"net"
 	"net/netip"
 	"os"
-	"slices"
-	"syscall"
 	"testing"
 	"unsafe"
-
-	"golang.org/x/net/route"
-
-	"github.com/djylb/tunx"
 )
 
 // The ioctl structures must match <net/if.h> and <netinet6/in6_var.h>
@@ -44,86 +37,4 @@ func TestDarwinMask(t *testing.T) {
 	}
 }
 
-// routedVia reports whether the main table has p on interface index.
-func routedVia(t *testing.T, p netip.Prefix, index int) bool {
-	t.Helper()
-	af := syscall.AF_INET
-	if p.Addr().Is6() {
-		af = syscall.AF_INET6
-	}
-	rib, err := route.FetchRIB(af, route.RIBTypeRoute, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	msgs, err := route.ParseRIB(route.RIBTypeRoute, rib)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, m := range msgs {
-		rm, ok := m.(*route.RouteMessage)
-		if !ok || rm.Index != index || len(rm.Addrs) <= syscall.RTAX_DST {
-			continue
-		}
-		var a netip.Addr
-		switch d := rm.Addrs[syscall.RTAX_DST].(type) {
-		case *route.Inet4Addr:
-			a = netip.AddrFrom4(d.IP)
-		case *route.Inet6Addr:
-			a = netip.AddrFrom16(d.IP)
-		}
-		if a == p.Addr() {
-			return true
-		}
-	}
-	return false
-}
-
-// TestDarwinUtunRoot creates a utun, sets addresses and routes on it,
-// changes them and closes it (root only; it touches nothing but its own
-// utun).
-func TestDarwinUtunRoot(t *testing.T) {
-	if os.Geteuid() != 0 {
-		t.Skip("needs root")
-	}
-	if c := (&Driver{}).Detect(); !c.TUN {
-		t.Fatalf("TUN not detected: %v", c.WhyTUN)
-	}
-	pd, err := (&Driver{}).OpenTUN(tunx.TunConfig{Name: "tun-a%d", MTU: 1400})
-	if err != nil {
-		t.Fatal(err)
-	}
-	x := pd.(*dev)
-	ifi, err := net.InterfaceByName(x.name)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = pd.Close()
-		if _, err := net.InterfaceByName(x.name); err == nil {
-			t.Errorf("%s still exists after Close", x.name)
-		}
-	}()
-	if ifi.MTU != 1400 || ifi.Flags&net.FlagUp == 0 {
-		t.Fatalf("interface %+v", ifi)
-	}
-	a4, a6, r4, r6, cf := configureDualStack(t, pd, x)
-	as, _ := ifi.Addrs()
-	var got []string
-	for _, a := range as {
-		got = append(got, a.String())
-	}
-	if !slices.Contains(got, a4.String()) || !slices.Contains(got, a6.String()) {
-		t.Fatalf("addresses %v", got)
-	}
-	for _, p := range []netip.Prefix{r4, r6, a4.Masked(), a6.Masked()} {
-		if !routedVia(t, p, ifi.Index) {
-			t.Fatalf("no route %v via %s", p, x.name)
-		}
-	}
-	if _, err := cf.Configure(2, []netip.Prefix{a4}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if routedVia(t, r4, ifi.Index) || routedVia(t, r6, ifi.Index) || routedVia(t, a6.Masked(), ifi.Index) {
-		t.Fatal("removed routes still present")
-	}
-}
+func nativeFile(x *dev) *os.File { return x.d.File() }

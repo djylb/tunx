@@ -45,6 +45,42 @@ jobs:
             sudo unshare --net "$RUNNER_TEMP/$pkg.test" -test.v -test.timeout=90s
           done
 
+  freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cross-platform-actions/action@v1.8.0
+        with:
+          operating_system: freebsd
+          version: '15.1'
+      - name: Run FreeBSD tests and privileged device tests
+        shell: cpa.sh {0}
+        run: |
+          set -eu
+          sudo pkg install -y go
+          go test -count=1 -timeout=120s ./...
+          go test -c -o /tmp/tundrv.test ./tundrv
+          sudo /tmp/tundrv.test -test.v -test.timeout=90s
+
+  openbsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: cross-platform-actions/action@v1.8.0
+        with:
+          operating_system: openbsd
+          version: '8.0'
+      - name: Run OpenBSD tests and privileged device tests
+        shell: cpa.sh {0}
+        run: |
+          set -eu
+          sudo pkg_add go
+          go test -count=1 -timeout=120s ./...
+          go test -c -o /tmp/tundrv.test ./tundrv
+          sudo /tmp/tundrv.test -test.v -test.timeout=90s
+
   cross-vet:
     runs-on: ubuntu-latest
     steps:
@@ -58,7 +94,7 @@ jobs:
       - name: go vet and test build for every target
         shell: bash
         run: |
-          for target in linux/amd64 linux/arm64 windows/386 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64; do
+          for target in linux/amd64 linux/arm64 windows/386 windows/amd64 windows/arm64 darwin/amd64 darwin/arm64 freebsd/amd64 freebsd/arm64 openbsd/amd64 openbsd/arm64; do
             export GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0
             go vet ./...
             go test -c -o /dev/null ./...

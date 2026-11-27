@@ -27,7 +27,8 @@ const (
 type Device interface {
 	Read(b []byte) (int, error)
 	Write(b []byte) (int, error)
-	// MTU reads the current interface MTU, or returns 0 if it cannot be read.
+	// MTU reports the current interface MTU, or 0 if it cannot be read.
+	// A platform-supplied packet device may report its provider's declared MTU.
 	MTU() int
 	Close() error
 	Layer() Layer
@@ -165,6 +166,14 @@ type Driver interface {
 // TUNOpener creates layer 3 devices.
 type TUNOpener interface {
 	OpenTUN(c TunConfig) (Device, error)
+}
+
+// TUNFDOpener adopts an open layer 3 packet descriptor. On success the
+// device owns fd and closes it on Close. On error the caller retains fd.
+// Name and MTU describe the supplied device. packetInfo selects the native
+// four-byte packet header. The platform owns interface configuration.
+type TUNFDOpener interface {
+	OpenTUNFD(fd int, c TunConfig, packetInfo bool) (Device, error)
 }
 
 // TAPOpener creates layer 2 devices.

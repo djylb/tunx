@@ -102,7 +102,7 @@ func TestWindowsWintunElevated(t *testing.T) {
 	if ifi.MTU != 1400 {
 		t.Errorf("MTU %d", ifi.MTU)
 	}
-	a4, a6, r4, r6, cf := configureDualStack(t, pd, x)
+	a4, a6, r4, r6, cf := configureDualStack(t, pd, x, nil)
 	if !hasAddr(x.plat.luid, a4.Addr()) || !hasAddr(x.plat.luid, a6.Addr()) {
 		t.Fatal("addresses missing")
 	}

@@ -5,7 +5,7 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | Package | What it provides | Platforms |
 | --- | --- | --- |
 | `tunx` | Packet and frame I/O contracts, attachment capabilities, versioned plans and route policy | All |
-| `tundrv` | Native layer 3 devices, MTU changes, interface addresses and routes | Linux, macOS, Windows |
+| `tundrv` | Native layer 3 devices, MTU changes, interface addresses and routes | Linux, macOS, FreeBSD, OpenBSD, Windows |
 | `l2drv` | TAP devices, bridge and macvlan attachments, raw Ethernet neighbor ports | Linux |
 | `routedrv` | Routing table ownership, marked-socket policies and egress guards | Linux |
 | `ifplan` | Reconciliation and readback for addresses and routes on one interface | All |
@@ -45,9 +45,27 @@ func configure(addr netip.Prefix) (err error) {
 
 `Configure` accepts the complete desired address and route lists. Start at version 1 and increment for each new plan. Reuse the same version to retry a partial installation. The returned `Applied.V4` and `Applied.V6` report which families the driver verified. Routes use masked network prefixes. Interface addresses retain their host bits. An empty plan removes previously owned entries. Routes are installed exclusively, and a conflicting route produces an error.
 
+## Adopt an open TUN descriptor
+
+On Linux, macOS, FreeBSD and OpenBSD, `tundrv.Driver` supports the optional `tunx.TUNFDOpener` interface. Pass a descriptor from the process or service that configured the interface.
+
+```go
+func adopt(driver tunx.Driver, fd int, mtu int, packetInfo bool) (tunx.Device, error) {
+    opener, ok := driver.(tunx.TUNFDOpener)
+    if !ok {
+        return nil, tunx.ErrNoDriver
+    }
+    return opener.OpenTUNFD(fd, tunx.TunConfig{MTU: mtu}, packetInfo)
+}
+```
+
+On success, the returned device owns the descriptor. Call its `Close` to release it. On error, the caller retains the descriptor. If an `os.File` already owns it, pass a duplicate. `TunConfig.Name` is an optional label and `MTU()` returns the declared MTU. The provider manages link settings, addresses and routes. The returned device exposes packet I/O only.
+
+Set `packetInfo` to match the framing on the supplied descriptor. Use `false` for raw IP, `true` for Linux TUN packet information, and `true` for the four-byte address family on macOS utun, OpenBSD tun and FreeBSD tun with interface headers enabled. Supply one IP packet per read or write, with offload headers disabled. Applications always read and write the IP packet itself.
+
 ## Platform setup
 
-Assert `tunx.TUNOpener`, `TAPOpener`, `Attachers` and `UplinkOpener` on a registered driver for the operations you need. Call `Driver.Detect` to inspect host capabilities and the reasons an operation is unavailable. Linux device creation needs `/dev/net/tun` and `CAP_NET_ADMIN`. Raw Ethernet ports also need `CAP_NET_RAW`. macOS assigns the utun name and requires elevated privileges. Windows needs an elevated process and its tunnel DLL. Set `Driver.GUIDNamespace` before the first Windows open to scope stable adapter identities.
+Assert `tunx.TUNOpener`, `TAPOpener`, `Attachers` and `UplinkOpener` on a registered driver for the operations you need. Call `Driver.Detect` to inspect host capabilities and the reasons an operation is unavailable. Linux device creation needs `/dev/net/tun` and `CAP_NET_ADMIN`. Raw Ethernet ports also need `CAP_NET_RAW`. macOS assigns the utun name and requires elevated privileges. On FreeBSD and OpenBSD, use root to create a tunnel. Use `tun%d` to allocate an unused unit or `tunN` to request a specific unit. Closing a created device destroys its interface. Windows needs an elevated process and its tunnel DLL. Set `Driver.GUIDNamespace` before the first Windows open to scope stable adapter identities.
 
 On Windows, place `wintun.dll` beside the executable or install it in System32. To embed the signed DLLs when building from a writable checkout, run `scripts/fetch-wintun.sh` there before building. The script verifies the release archive and per-architecture checksums. Include the copied `tundrv/wintun/LICENSE-wintun.txt` when distributing the embedded DLLs.
 
@@ -63,4 +81,4 @@ The claim uses a Linux abstract Unix socket named for the priority band. It coor
 
 ## Tests
 
-Run `go test -race -timeout=120s ./...`. Linux tests that create devices or modify routing tables create private network namespaces. To exercise these paths, run with namespace privileges, network administration capabilities and access to the TUN device. macOS and Windows have native driver tests for hosts with the required privileges.
+Run `go test -race -timeout=120s ./...`. Linux tests that create devices or modify routing tables create private network namespaces. To exercise these paths, run with namespace privileges, network administration capabilities and access to the TUN device. macOS and Windows have native driver tests for hosts with the required privileges. CI runs the FreeBSD and OpenBSD tests inside native virtual machines, including the privileged TUN tests. To run those tests on either BSD, build with `go test -c -o tundrv.test ./tundrv` and run `sudo ./tundrv.test -test.v -test.timeout=90s`.

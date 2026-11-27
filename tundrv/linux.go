@@ -94,3 +94,9 @@ func (*dev) Forwarding(ipv6 bool) (bool, error) { return hostForwarding(ipv6) }
 func (*Driver) Forwarding(ipv6 bool) (bool, error) { return hostForwarding(ipv6) }
 
 func (x *dev) OwnedRoutes() ([]netip.Prefix, []netip.Prefix) { return x.plat.conf.OwnedRoutes() }
+
+// tun_pi has two zero flag bytes followed by a big-endian EtherType.
+const (
+	packetIPv4 = 0x0800
+	packetIPv6 = 0x86dd
+)
