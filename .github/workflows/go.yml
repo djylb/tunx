@@ -45,6 +45,50 @@ jobs:
             sudo unshare --net "$RUNNER_TEMP/$pkg.test" -test.v -test.timeout=90s
           done
 
+  native-routing:
+    name: elevated routing and devices (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ macos-latest, windows-latest ]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Fetch the pinned Wintun DLLs
+        if: runner.os == 'Windows'
+        shell: bash
+        run: bash scripts/fetch-wintun.sh
+      - name: Exercise Wintun, IP Helper and WFP as administrator
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TUNX_PRIVILEGED_CI: '1'
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'This job requires an elevated runner.'
+          }
+          go test -race -count=1 -timeout=90s -p 1 -v ./tundrv ./routedrv
+      - name: Exercise utun, scoped routes and PF as root
+        if: runner.os == 'macOS'
+        run: |
+          go test -race -c -o "$RUNNER_TEMP/tundrv.test" ./tundrv
+          go test -race -c -o "$RUNNER_TEMP/routedrv.test" ./routedrv
+          sudo "$RUNNER_TEMP/tundrv.test" -test.v -test.timeout=90s
+          # Install the dedicated hook in this disposable VM's filter rules.
+          awk '/^anchor / && !hook { print "anchor \"tunx/*\""; hook=1 } { print } END { if (!hook) exit 1 }' /etc/pf.conf > "$RUNNER_TEMP/pf.conf"
+          sudo /sbin/pfctl -f "$RUNNER_TEMP/pf.conf"
+          if ! sudo /sbin/pfctl -si | grep -q 'Status: Enabled'; then
+            sudo /sbin/pfctl -e
+          fi
+          sudo env TUNX_PRIVILEGED_CI=1 "$RUNNER_TEMP/routedrv.test" -test.v -test.timeout=90s
+
   freebsd:
     runs-on: ubuntu-latest
     timeout-minutes: 30

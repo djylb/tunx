@@ -21,6 +21,7 @@ import (
 
 	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/ifplan"
+	"github.com/djylb/tunx/internal/winip"
 )
 
 // detect: Wintun needs an elevated process and a loadable wintun.dll; a
@@ -53,17 +54,10 @@ const (
 	ifTypeVirtual  = 53 // Wintun and other software tunnels, ours included
 )
 
-// ptrOf is p as the untyped pointer the iphlpapi calls take: the one place
-// the adapter code converts to unsafe.Pointer. The callers pass pointers to
-// live structs of x/sys/windows and use the result at once, in the call.
-func ptrOf[T any](p *T) unsafe.Pointer {
-	return unsafe.Pointer(p) //nolint:gosec // G103: the argument of a Win32 call, converted where the call is made
-}
-
 // initRow runs an Initialize*Entry procedure of iphlpapi on row: they
 // return nothing, so neither the result nor the error means anything.
 func initRow[T any](p *windows.LazyProc, row *T) {
-	_, _, e := p.Call(uintptr(ptrOf(row)))
+	_, _, e := p.Call(uintptr(winip.Pointer(row)))
 	_ = e
 }
 
@@ -80,7 +74,7 @@ func hostForwards(family uint16) (bool, error) {
 	if err := windows.GetIpInterfaceTable(family, &t); err != nil {
 		return false, err
 	}
-	defer windows.FreeMibTable(ptrOf(t))
+	defer windows.FreeMibTable(winip.Pointer(t))
 	for _, r := range ifaceRows(t) {
 		typ := r.InterfaceLuid >> 48
 		if typ != ifTypeLoopback && typ != ifTypeVirtual && r.ForwardingEnabled != 0 {
@@ -230,10 +224,6 @@ var (
 	procInitializeUnicastIPAddressEntry = iphlpapi.NewProc("InitializeUnicastIpAddressEntry")
 	procCreateUnicastIPAddressEntry     = iphlpapi.NewProc("CreateUnicastIpAddressEntry")
 	procDeleteUnicastIPAddressEntry     = iphlpapi.NewProc("DeleteUnicastIpAddressEntry")
-	procInitializeIPForwardEntry        = iphlpapi.NewProc("InitializeIpForwardEntry")
-	procCreateIPForwardEntry2           = iphlpapi.NewProc("CreateIpForwardEntry2")
-	procDeleteIPForwardEntry2           = iphlpapi.NewProc("DeleteIpForwardEntry2")
-	procSetIPInterfaceEntry             = iphlpapi.NewProc("SetIpInterfaceEntry")
 )
 
 func call(p *windows.LazyProc, arg unsafe.Pointer) error {
@@ -290,10 +280,7 @@ func (p *platform) ipInterfaces(visit func(*windows.MibIpInterfaceRow) error) er
 
 func writeMTU(row *windows.MibIpInterfaceRow, mtu int) error {
 	row.NlMtu = uint32(mtu)
-	if row.Family == windows.AF_INET {
-		row.SitePrefixLength = 0 // must be 0 for IPv4 on a set
-	}
-	return call(procSetIPInterfaceEntry, ptrOf(row))
+	return winip.SetInterface(row)
 }
 
 func (p *platform) setMTU(mtu int) error {
@@ -331,22 +318,22 @@ func (o winOps) Inspect() (ifplan.Observed, error) {
 	if err := windows.GetUnicastIpAddressTable(windows.AF_UNSPEC, &addrs); err != nil {
 		return ifplan.Observed{}, err
 	}
-	defer windows.FreeMibTable(ptrOf(addrs))
+	defer windows.FreeMibTable(winip.Pointer(addrs))
 	var routes *windows.MibIpForwardTable2
 	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &routes); err != nil {
 		return ifplan.Observed{}, err
 	}
-	defer windows.FreeMibTable(ptrOf(routes))
+	defer windows.FreeMibTable(winip.Pointer(routes))
 	out := ifplan.Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[netip.Prefix]bool{}}
 	for _, a := range unsafe.Slice(&addrs.Table[0], addrs.NumEntries) { //nolint:gosec // G103: NumEntries rows follow Table in this system allocation.
 		if a.InterfaceLuid == o.luid {
-			p := netip.PrefixFrom(sockaddrAddr(ptrOf(&a.Address)), int(a.OnLinkPrefixLength))
+			p := netip.PrefixFrom(sockaddrAddr(winip.Pointer(&a.Address)), int(a.OnLinkPrefixLength))
 			out.Addresses[p] = a.DadState == 4 && a.ValidLifetime != 0 && a.PreferredLifetime != 0
 		}
 	}
 	for _, r := range routes.Rows() {
-		if r.InterfaceLuid == o.luid && r.Protocol == windows.MIB_IPPROTO_NETMGMT && sockaddrAddr(ptrOf(&r.NextHop)).IsUnspecified() {
-			p := netip.PrefixFrom(sockaddrAddr(ptrOf(&r.DestinationPrefix.Prefix)), int(r.DestinationPrefix.PrefixLength))
+		if r.InterfaceLuid == o.luid && r.Protocol == windows.MIB_IPPROTO_NETMGMT && sockaddrAddr(winip.Pointer(&r.NextHop)).IsUnspecified() {
+			p := netip.PrefixFrom(sockaddrAddr(winip.Pointer(&r.DestinationPrefix.Prefix)), int(r.DestinationPrefix.PrefixLength))
 			out.Routes[p] = true
 		}
 	}
@@ -373,14 +360,14 @@ func (o winOps) addrRow(a netip.Prefix) *windows.MibUnicastIpAddressRow {
 	var row windows.MibUnicastIpAddressRow
 	initRow(procInitializeUnicastIPAddressEntry, &row)
 	row.InterfaceLuid = o.luid
-	putSockaddr(ptrOf(&row.Address), a.Addr())
+	putSockaddr(winip.Pointer(&row.Address), a.Addr())
 	row.OnLinkPrefixLength = uint8(a.Bits())
 	row.DadState = 4 // IpDadStatePreferred
 	return &row
 }
 
 func (o winOps) AddAddr(a netip.Prefix) error {
-	err := call(procCreateUnicastIPAddressEntry, ptrOf(o.addrRow(a)))
+	err := call(procCreateUnicastIPAddressEntry, winip.Pointer(o.addrRow(a)))
 	if errors.Is(err, windows.ERROR_OBJECT_ALREADY_EXISTS) {
 		return fs.ErrExist
 	}
@@ -388,24 +375,7 @@ func (o winOps) AddAddr(a netip.Prefix) error {
 }
 
 func (o winOps) DelAddr(a netip.Prefix) error {
-	return call(procDeleteUnicastIPAddressEntry, ptrOf(o.addrRow(a)))
-}
-
-func (o winOps) routeRow(r netip.Prefix) *windows.MibIpForwardRow2 {
-	var row windows.MibIpForwardRow2
-	initRow(procInitializeIPForwardEntry, &row)
-	row.InterfaceLuid = o.luid
-	r = r.Masked()
-	putSockaddr(ptrOf(&row.DestinationPrefix.Prefix), r.Addr())
-	row.DestinationPrefix.PrefixLength = uint8(r.Bits())
-	zero := netip.IPv4Unspecified()
-	if r.Addr().Unmap().Is6() {
-		zero = netip.IPv6Unspecified()
-	}
-	putSockaddr(ptrOf(&row.NextHop), zero) // on-link
-	row.Metric = 0
-	row.Protocol = windows.MIB_IPPROTO_NETMGMT
-	return &row
+	return call(procDeleteUnicastIPAddressEntry, winip.Pointer(o.addrRow(a)))
 }
 
 // AddRoute adds r on this adapter only if no other interface routes the
@@ -414,11 +384,11 @@ func (o winOps) AddRoute(r netip.Prefix) error {
 	if idx := o.routedElsewhere(r.Masked()); idx != 0 {
 		return errors.New("tunx: already routed via interface " + strconv.Itoa(int(idx)))
 	}
-	return call(procCreateIPForwardEntry2, ptrOf(o.routeRow(r)))
+	return winip.ChangeRoute(o.luid, r.Masked(), netip.Addr{}, 0, true)
 }
 
 func (o winOps) DelRoute(r netip.Prefix) error {
-	return call(procDeleteIPForwardEntry2, ptrOf(o.routeRow(r)))
+	return winip.ChangeRoute(o.luid, r.Masked(), netip.Addr{}, 0, false)
 }
 
 // routedElsewhere is the index of another interface with a route of
@@ -432,12 +402,12 @@ func (o winOps) routedElsewhere(r netip.Prefix) uint32 {
 	if windows.GetIpForwardTable2(fam, &t) != nil {
 		return 0
 	}
-	defer windows.FreeMibTable(ptrOf(t))
+	defer windows.FreeMibTable(winip.Pointer(t))
 	for _, row := range t.Rows() {
 		if row.InterfaceLuid == o.luid || int(row.DestinationPrefix.PrefixLength) != r.Bits() {
 			continue
 		}
-		if sockaddrAddr(ptrOf(&row.DestinationPrefix.Prefix)) == r.Addr().Unmap() {
+		if sockaddrAddr(winip.Pointer(&row.DestinationPrefix.Prefix)) == r.Addr().Unmap() {
 			return row.InterfaceIndex
 		}
 	}

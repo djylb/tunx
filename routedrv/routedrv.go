@@ -1,8 +1,13 @@
 // Package routedrv supplies platform factories for device routing policies
-// and DNS and egress guards. These facilities are available on Linux.
+// and DNS and egress guards. These facilities are available on Linux, macOS and Windows.
 package routedrv
 
-import "github.com/djylb/tunx"
+import (
+	"errors"
+	"syscall"
+
+	"github.com/djylb/tunx"
+)
 
 // Router builds a factory whose devices share the policy rules.
 func Router(c tunx.RouteConfig) (tunx.RouterFunc, error) { return router(c) }
@@ -16,9 +21,37 @@ func Guard(c tunx.RouteConfig) (tunx.GuardFunc, error) { return guard(c) }
 // Swept counts the rules and routes removed during recovery.
 type Swept struct{ Rules, Routes int }
 
-// Claim exclusively binds the policy's priority band in this network namespace
-// and sweeps its rules and dedicated tables. Hold it until all users close.
-// The abstract Unix socket coordinates cooperating processes. Any process in
-// the namespace can reserve the name, and privileged peers can change rules.
-// The kernel releases the socket when the last descriptor closes.
+// Claim acquires the host policy and recovers changes from its previous owner.
+// Hold the claim until every router and guard has closed.
 func Claim(c tunx.RouteConfig) (release func(), swept Swept, err error) { return claim(c) }
+
+// Recover acquires, sweeps and releases an inactive policy.
+func Recover(c tunx.RouteConfig) (Swept, error) {
+	release, swept, err := Claim(c)
+	if err == nil {
+		release()
+	}
+	return swept, err
+}
+
+// BindSocket selects the host path for a transport socket before connect.
+// network is tcp4, tcp6, udp4 or udp6 as supplied by net.Dialer.Control.
+// uplink is the physical interface index on macOS and Windows. Linux uses
+// the configured socket mark and ignores uplink.
+func BindSocket(c tunx.RouteConfig, network string, uplink int, conn syscall.RawConn) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if conn == nil {
+		return errors.New("tunx: missing socket")
+	}
+	return bindSocket(c, network, uplink, conn)
+}
+
+func socketOption(conn syscall.RawConn, set func(uintptr) error) error {
+	var sockErr error
+	if err := conn.Control(func(fd uintptr) { sockErr = set(fd) }); err != nil {
+		return err
+	}
+	return sockErr
+}

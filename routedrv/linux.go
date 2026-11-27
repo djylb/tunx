@@ -3,6 +3,10 @@
 package routedrv
 
 import (
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
 	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/internal/rtnl"
 )
@@ -50,4 +54,14 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 		return nil, Swept{Rules: rules, Routes: routes}, err
 	}
 	return release, Swept{Rules: rules, Routes: routes}, nil
+}
+
+func bindSocket(c tunx.RouteConfig, _ string, _ int, conn syscall.RawConn) error {
+	return socketOption(conn, func(fd uintptr) error {
+		mark, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK)
+		if err != nil {
+			return err
+		}
+		return unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(uint32(mark)&^c.Mark.Mask|c.Mark.Value))
+	})
 }

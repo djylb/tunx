@@ -7,7 +7,7 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `tunx` | Packet and frame I/O contracts, attachment capabilities, versioned plans and route policy | All |
 | `tundrv` | Native layer 3 devices, MTU changes, interface addresses and routes | Linux, macOS, FreeBSD, OpenBSD, Windows |
 | `l2drv` | TAP devices, bridge and macvlan attachments, raw Ethernet neighbor ports | Linux |
-| `routedrv` | Routing table ownership, marked-socket policies and egress guards | Linux |
+| `routedrv` | Route ownership, per-socket host routing, DNS and egress guards | Linux, macOS, Windows (amd64 and arm64) |
 | `ifplan` | Reconciliation and readback for addresses and routes on one interface | All |
 | `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4, ARP and IPv6 neighbor discovery | All |
 
@@ -73,12 +73,47 @@ On Windows, place `wintun.dll` beside the executable or install it in System32. 
 
 Use `l2drv.New` with a `Config` that selects a bridge or macvlan parent. A bridge shares one TAP across attached MAC addresses. Each macvlan address gets a private interface. Choose a prefix of at most six bytes. When recovering a prefix reserved exclusively for your instance, call the driver's `SweepMacvlans` before opening attachments. Recovery uses the link type and alias, including after a rename. `OpenUplink` binds neighbor discovery to an explicitly selected Ethernet link and on-link prefix.
 
-For policy routing, provide the same `tunx.RouteConfig` to `routedrv.Claim`, `Router` and `Guard`. Reserve two distinct tables and 16 consecutive priorities starting at `PriorityBase`, disjoint from other policies. Recovery matches each rule's complete selectors and table, and clears routes in both dedicated tables. When a preceding foreign rule would also match a kernel delete request, recovery preserves both rules and reports the priority.
-
-The claim uses a Linux abstract Unix socket named for the priority band. It coordinates cooperating processes in the same network namespace. Other processes there can occupy the socket name and privileged peers can change routing state. Call `routedrv.Claim` before installation, hold the claim while the policy is active, and release it after closing the routers and guards. Handle factory errors, including `tunx.ErrNoDriver` on unsupported platforms. Reuse one factory from `routedrv.Router` for interfaces that share a table and its rules. `Router.Set` installs a versioned plan. `Router.Watch` reports changes and repairs in the bound network namespace.
-
 `pkt.ParseFrame` returns a decoded header for the supplied bytes. Pass that header alongside the same frame to helpers such as `Transport`, `GuardDrop` and `FrameNeighbor`. `pkt.NewDHCP` runs over caller-provided frame and lease callbacks. A nil clock uses system time. Supply a `pkt.Clock` to control retransmission and lease deadlines.
+
+## Routing policy
+
+Use one `tunx.RouteConfig` for `routedrv.Claim`, `Router`, `Guard` and `BindSocket`. Reserve two distinct table IDs and 16 consecutive priorities starting at `PriorityBase`. Acquire the claim before opening routers or a guard. Keep the guard active while removing the routes, then close the guard and release the claim. `Claim` cleans up an interrupted run before returning. Use `Recover` when only cleanup is needed.
+
+Open a router by the name of a tunnel you control. `Set` installs a versioned IPv4 and IPv6 plan. `Routes` checks the kernel, repairs missing routes and reports the applied version for each family. `Watch` triggers checks on route changes. A throw prefix follows the host path. More-specific policy prefixes take precedence, with throw winning a tie.
+
+| Behavior | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Capture | Dedicated routing table and policy rules | Main-table routes plus scoped uplink defaults | IP Helper routes and a manual tunnel interface metric |
+| Transport socket | `SO_MARK` with the configured value and mask | `IP_BOUND_IF` or `IPV6_BOUND_IF` on the uplink | `IP_UNICAST_IF` or `IPV6_UNICAST_IF` on the uplink |
+| Exit guard | Routing rules for DNS and an unreachable table for the kill switch | PF filter anchor per claim | IPv4 and IPv6 WFP outbound connect filters in a dynamic session |
+| Crash recovery | Abstract Unix socket claim and a sweep of both reserved tables | Locked journal under `/var/run`, native route markers and the reserved PF anchor | Global named claim, machine registry journal and automatic WFP session cleanup |
+| Managed dummy links | Available | Unavailable | Unavailable |
+
+On Linux, reuse one router factory for devices sharing rules. The claim coordinates cooperating processes in the network namespace. Recovery compares the complete rule selectors before deletion and reports ambiguous priorities.
+
+On macOS and Windows, reserve the policy IDs host-wide. Open one guard per claim. The driver records each route's destination, interface, gateway and native marker before installation. It builds CIDRs around throw ranges and local routes, and leaves the physical default available to bound sockets. With `TunnelLocal`, the router can override specific host networks. A conflicting foreign host route that cannot be overridden exclusively produces an error. Windows uses interface metric 1 while that family has an active plan and restores the previous automatic or manual setting on removal. Route and interface metrics apply to the whole host routing compartment.
+
+Set `TransportPeers` to the numeric TCP or UDP endpoints that carry the tunnel. The native guards allow loopback, the claimed tunnel interfaces and these transport exceptions. macOS matches the guard process's effective user ID for the exceptions. Windows matches its executable. DNS over TCP or UDP port 53 that would leave elsewhere is blocked. Enabling the kill switch also blocks other host egress, including access to the physical LAN. Linux identifies exceptions with the socket mark and can route DNS through the tunnel before the normal prefix lookup.
+
+For macOS, enable PF and configure `anchor "tunx/*"` as the first filter rule. Reserve that subtree for the library. Keep physical uplinks subject to PF and use interface-bound states for stateful pass rules on tunnel interfaces. PF evaluates existing states before filter rules. Guard activation checks for conflicting live states and returns an error if they would bypass the requested policy. The library replaces and flushes its child anchor. On Windows, WFP replaces both families' filters in a transaction and releases them when the process or guard closes.
+
+Set the dialer's control hook before connecting the tunnel transport. Supply the index of the physical uplink on macOS and Windows. Linux uses the configured mark.
+
+```go
+cfg := tunx.RouteConfig{
+    Table: 100, BlockTable: 101, PriorityBase: 18000,
+    Mark: tunx.Mark{Value: 1, Mask: 1},
+    TransportPeers: []netip.AddrPort{peer},
+}
+dialer := net.Dialer{
+    Control: func(network, _ string, raw syscall.RawConn) error {
+        return routedrv.BindSocket(cfg, network, uplink.Index, raw)
+    },
+}
+```
+
+The complete claim, guard, router and dialer lifetime is shown in the [router example](routedrv/example_test.go).
 
 ## Tests
 
-Run `go test -race -timeout=120s ./...`. Linux tests that create devices or modify routing tables create private network namespaces. To exercise these paths, run with namespace privileges, network administration capabilities and access to the TUN device. macOS and Windows have native driver tests for hosts with the required privileges. CI runs the FreeBSD and OpenBSD tests inside native virtual machines, including the privileged TUN tests. To run those tests on either BSD, build with `go test -c -o tundrv.test ./tundrv` and run `sudo ./tundrv.test -test.v -test.timeout=90s`.
+Run `go test -race -timeout=120s ./...`. Linux tests that create devices or modify routing tables create private network namespaces. To exercise these paths, run with namespace privileges, network administration capabilities and access to the TUN device. The elevated routing CI job runs on disposable macOS and Windows runners. It exercises device creation, route readback and repair, guard replacement and cleanup after process exit. The privileged routing test requires `TUNX_PRIVILEGED_CI=1`. CI runs the FreeBSD and OpenBSD tests inside native virtual machines, including the privileged TUN tests. To run those tests on either BSD, build with `go test -c -o tundrv.test ./tundrv` and run `sudo ./tundrv.test -test.v -test.timeout=90s`.

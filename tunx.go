@@ -201,7 +201,8 @@ var ErrProxyOffLink = errors.New("tunx: neighbor proxy not applicable")
 // Router installs the routing policy of one interface the program
 // created: ranges routed out the interface while the program's own
 // (marked) sockets keep the host's routes. On Linux it is a routing table
-// of its own and two rules per family that skip marked sockets. It is
+// of its own and two rules per family that skip marked sockets. macOS and Windows use
+// interface-bound transport sockets and host-table routes. It is
 // opened per device and closed with it; Close removes everything it
 // installed.
 type Router interface {
@@ -249,19 +250,27 @@ type Mark struct{ Value, Mask uint32 }
 // RoutePriorityCount is the number of consecutive priorities reserved by a policy.
 const RoutePriorityCount = 16
 
-// RouteConfig describes one policy in a network namespace. Reserve disjoint
+// RouteConfig describes one host policy (one network namespace on Linux). Reserve disjoint
 // tables and priority bands for independently managed policies.
 type RouteConfig struct {
 	Table, BlockTable uint32
 	PriorityBase      uint32
 	Mark              Mark
 	TunnelLocal       bool
+	// TransportPeers permits TCP and UDP transport to these exact endpoints
+	// through the macOS and Windows exit guard. Linux uses the socket mark.
+	TransportPeers []netip.AddrPort
 	// Report receives guard repairs and errors. It may be nil.
 	Report func(restored int, err error)
 }
 
 // Validate checks the configuration before a claim or any kernel change.
 func (c RouteConfig) Validate() error {
+	for _, peer := range c.TransportPeers {
+		if !peer.IsValid() || peer.Port() == 0 || peer.Addr().IsUnspecified() || peer.Addr().IsMulticast() || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
+			return fmt.Errorf("tunx: invalid transport peer %v", peer)
+		}
+	}
 	for _, t := range [...]uint32{c.Table, c.BlockTable} {
 		switch t {
 		case 0, 253, 254, 255:
@@ -283,12 +292,11 @@ func (c RouteConfig) Validate() error {
 // RouterFunc opens the Router of the interface named name.
 type RouterFunc func(name string) (Router, error)
 
-// Guard is an open exit guard beside the routing policy: DNS
-// (port 53) of the program's unmarked sockets captured into the policy's
-// table; with the kill switch, unreachable routes for what the table no
-// longer routes.
+// Guard protects DNS and optionally all host egress. Linux captures DNS with
+// routing rules. macOS and Windows block DNS on other interfaces, with
+// exceptions for the configured transport peers.
 type Guard interface {
-	// SetBlock turns the kill switch on or off while the DNS capture
+	// SetBlock turns the kill switch on or off while DNS protection
 	// stays in place (make before break). A failure leaves the
 	// guard as it was.
 	SetBlock(on bool) error
