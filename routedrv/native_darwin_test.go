@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"testing"
@@ -308,50 +307,25 @@ func TestPFControlPlaneTags(t *testing.T) {
 	}
 }
 
-// The guard's drift checks depend on reading back a nested anchor that pfctl
-// loaded. Exercise that contract on a scratch anchor below the CI hook.
+// pfctl reports an optimizer failure for filter-only loads but exits zero
+// with the anchor flushed. Both guard modes must read back as loaded.
 func TestPFAnchorReadback(t *testing.T) {
 	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
 		t.Skip("requires a disposable elevated CI runner")
 	}
-	cfg := tunx.RouteConfig{PriorityBase: 99}
-	name := anchor(cfg)
-	t.Cleanup(func() { _, _ = pf("-a", name, "-F", "rules") })
-	cmd := exec.Command("/sbin/pfctl", "-R", "-a", name, "-f", "-")
-	cmd.Stdin = strings.NewReader("pass out on lo0 all no state tag tunx_99\n")
-	out, err := cmd.CombinedOutput()
-	t.Logf("load: %v %s", err, out)
-	for _, args := range [][]string{{"-v", "-s", "Anchors"}, {"-a", "tunx", "-s", "Anchors"}, {"-a", name, "-s", "rules"}} {
-		out, err = exec.Command("/sbin/pfctl", args...).CombinedOutput()
-		t.Logf("pfctl %v: %v\n%s", args, err, out)
-	}
-	// Repeat with the guard's exact rule text and process setup.
-	lock, err := os.CreateTemp(t.TempDir(), "lock")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = lock.Close() }()
-	enable := exec.Command("/sbin/pfctl", "-E")
-	enable.Stdout, enable.Stderr = lock, lock
-	t.Logf("enable: %v", enable.Run())
-	token, err := tokenReceipt(lock)
-	t.Logf("token %d %v", token, err)
-	t.Cleanup(func() { _, _ = pf("-X", strconv.FormatUint(token, 10)) })
-	p := &policy{cfg: cfg}
+	p := &policy{cfg: tunx.RouteConfig{PriorityBase: 99}}
+	t.Cleanup(func() { _, _ = pf("-a", anchor(p.cfg), "-F", "rules") })
 	for _, block := range []bool{false, true} {
-		rules, e := pfRules(p, []netip.AddrPort{netip.MustParseAddrPort("198.18.0.1:9")}, block)
-		t.Logf("rules %v:\n%s", e, rules)
-		ld := exec.Command("/sbin/pfctl", "-R", "-a", name, "-f", "-")
-		ld.Stdin, ld.ExtraFiles = strings.NewReader(rules), []*os.File{lock}
-		out, e = ld.CombinedOutput()
-		t.Logf("guard load: %v %s", e, out)
-		back, e := anchorRules(cfg)
-		t.Logf("guard readback %v:\n%s", e, back)
-	}
-	exists, err := hasPFAnchor(name)
-	t.Logf("DIOCGETRULESETS %s: %v %v", name, exists, err)
-	rules, err := anchorRules(cfg)
-	if err != nil || strings.TrimSpace(rules) == "" {
-		t.Fatalf("readback %q %v", rules, err)
+		rules, err := pfRules(p, []netip.AddrPort{netip.MustParseAddrPort("198.18.0.1:9")}, block)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = loadAnchor(p, rules); err != nil {
+			t.Fatal(err)
+		}
+		back, err := anchorRules(p.cfg)
+		if err != nil || !strings.Contains(back, "block drop out quick") || !strings.Contains(back, "198.18.0.1") {
+			t.Fatalf("block %v readback %q %v", block, back, err)
+		}
 	}
 }

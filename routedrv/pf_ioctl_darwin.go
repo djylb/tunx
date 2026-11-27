@@ -26,30 +26,6 @@ func pfIO[T any](fd int, number uintptr, arg *T) error {
 	return unix.IoctlSetInt(fd, uint(request), int(uintptr(unsafe.Pointer(arg)))) //nolint:gosec // G103: PF expects the address of this pinned ABI-sized buffer.
 }
 
-// hasPFAnchor asks the kernel for the anchor by its full path. pfctl's
-// anchor listing is not a stable interface for nested paths.
-func hasPFAnchor(path string) (bool, error) {
-	fd, err := unix.Open("/dev/pf", unix.O_RDONLY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return false, err
-	}
-	defer func() { _ = unix.Close(fd) }()
-	var rs struct {
-		nr   uint32
-		path [1024]byte
-		name [64]byte
-	}
-	if len(path) >= len(rs.path) {
-		return false, errors.New("tunx: PF anchor path too long")
-	}
-	copy(rs.path[:], path)
-	err = pfIO(fd, 58, &rs) // DIOCGETRULESETS
-	if errors.Is(err, unix.EINVAL) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
 func restoreFilterHook() error {
 	fd, err := unix.Open("/dev/pf", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {

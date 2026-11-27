@@ -4,6 +4,7 @@ package routedrv
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -147,6 +148,16 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 	}
 	defer windows.FreeMibTable(winip.Pointer(t))
 	out := make(routeTable)
+	// IPv4 adds a local directed-broadcast host route for every on-link
+	// route. For an owned route that address is part of the route itself,
+	// not a host-delivered address, or each check would split the plan again.
+	owned := make(map[nativeRoute]bool)
+	for _, r := range t.Rows() {
+		dst := netip.PrefixFrom(winip.Addr(r.DestinationPrefix.Prefix), int(r.DestinationPrefix.PrefixLength))
+		if v4 && dst.IsValid() && dst.Bits() < 32 && winip.Addr(r.NextHop).IsUnspecified() && r.Protocol == windows.MIB_IPPROTO_NETMGMT && r.Metric == marker-1 {
+			owned[nativeRoute{Link: r.InterfaceLuid, Dst: netip.PrefixFrom(lastAddr(dst.Masked()), 32)}] = true
+		}
+	}
 	for _, r := range t.Rows() {
 		dst := netip.PrefixFrom(winip.Addr(r.DestinationPrefix.Prefix), int(r.DestinationPrefix.PrefixLength))
 		if !dst.IsValid() {
@@ -159,10 +170,17 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 		out[nativeRoute{Link: r.InterfaceLuid, Dst: dst.Masked(), Gateway: gw}] = observedRoute{
 			metric:        r.Metric,
 			marked:        r.Protocol == windows.MIB_IPPROTO_NETMGMT && r.Metric == marker-1,
-			localDelivery: r.Protocol == windows.MIB_IPPROTO_LOCAL && (dst.Bits() == dst.Addr().BitLen() || dst.Addr().IsLoopback() || dst.Addr().IsMulticast()),
+			localDelivery: r.Protocol == windows.MIB_IPPROTO_LOCAL && (dst.Bits() == dst.Addr().BitLen() || dst.Addr().IsLoopback() || dst.Addr().IsMulticast()) && !owned[nativeRoute{Link: r.InterfaceLuid, Dst: dst}],
 		}
 	}
 	return out, nil
+}
+
+func lastAddr(p netip.Prefix) netip.Addr {
+	b := p.Addr().As4()
+	v := binary.BigEndian.Uint32(b[:]) | (1<<(32-p.Bits()) - 1)
+	binary.BigEndian.PutUint32(b[:], v)
+	return netip.AddrFrom4(b)
 }
 
 func changeRoute(row nativeRoute, add bool, marker uint32) error {
@@ -192,48 +210,46 @@ func writeMetric(row *windows.MibIpInterfaceRow, auto uint8, metric uint32) erro
 	return winip.SetInterface(row)
 }
 
-// setMetric reports whether it may have written the interface. Windows can
-// rebuild an interface's routes on such a write, so callers re-read them.
-func (p *policy) setMetric(link uint64, v4, active bool) (bool, error) {
+func (p *policy) setMetric(link uint64, v4, active bool) error {
 	i := slices.IndexFunc(p.log.Metrics, func(m metricBackup) bool { return m.Link == link && m.V4 == v4 })
 	if !active {
 		if i >= 0 {
-			return true, p.restoreMetric(p.log.Metrics[i])
+			return p.restoreMetric(p.log.Metrics[i])
 		}
-		return false, nil
+		return nil
 	}
 	row, err := metricRow(link, v4)
 	if err != nil {
-		return false, err
+		return err
 	}
 	id, err := metricGUID(link)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if i >= 0 && p.log.Metrics[i].GUID != id {
 		if err = p.forgetMetric(p.log.Metrics[i]); err != nil {
-			return false, err
+			return err
 		}
 		i = -1
 	}
 	if row.UseAutomaticMetric == 0 && row.Metric == 1 {
-		return false, nil
+		return nil
 	}
 	if i < 0 {
 		p.log.Metrics = append(p.log.Metrics, metricBackup{GUID: id, Link: link, V4: v4, Metric: row.Metric, Automatic: row.UseAutomaticMetric})
 		if err = p.save(); err != nil {
 			p.log.Metrics = p.log.Metrics[:len(p.log.Metrics)-1]
-			return false, err
+			return err
 		}
 	}
 	if err = writeMetric(&row, 0, 1); err != nil {
-		return true, err
+		return err
 	}
 	row, err = metricRow(link, v4)
 	if err == nil && (row.UseAutomaticMetric != 0 || row.Metric != 1) {
-		return true, errors.New("tunx: interface metric missing after application")
+		return errors.New("tunx: interface metric missing after application")
 	}
-	return true, err
+	return err
 }
 func (p *policy) restoreMetric(m metricBackup) error {
 	id, err := metricGUID(m.Link)

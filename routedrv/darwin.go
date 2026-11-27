@@ -85,7 +85,7 @@ func (s policyStore) write(b []byte) error {
 	}
 	return s.root.Rename(path, s.path)
 }
-func (*policy) setMetric(_ uint64, _, _ bool) (bool, error) { return false, nil }
+func (*policy) setMetric(_ uint64, _, _ bool) error { return nil }
 func (*policy) restoreMetric(_ metricBackup) error {
 	return errors.New("tunx: unexpected Windows metric in Darwin journal")
 }

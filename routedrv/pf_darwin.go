@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -48,9 +49,12 @@ func anchor(c tunx.RouteConfig) string {
 }
 
 func anchorRules(c tunx.RouteConfig) (string, error) {
-	exists, err := hasPFAnchor(anchor(c))
-	if err != nil || !exists {
+	names, err := pf("-v", "-s", "Anchors")
+	if err != nil {
 		return "", err
+	}
+	if !slices.Contains(strings.Fields(names), anchor(c)) {
+		return "", nil
 	}
 	return pf("-a", anchor(c), "-s", "rules")
 }
@@ -197,6 +201,14 @@ func tokenReceipt(lock *os.File) (uint64, error) {
 	return 0, nil
 }
 
+// loadAnchor replaces the policy anchor's filter rules. The optimizer would
+// fold the protocol lists into tables, which -R forbids: pfctl then reports
+// the failure but exits zero with the anchor flushed.
+func loadAnchor(p *policy, rules string) error {
+	_, err := runPF(p.store.lock, rules, "-o", "none", "-R", "-a", anchor(p.cfg), "-f", "-")
+	return err
+}
+
 func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error {
 	root, err := pf("-s", "rules")
 	if err != nil {
@@ -231,7 +243,7 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 	if err = enablePF(p); err != nil {
 		return err
 	}
-	if _, err = runPF(p.store.lock, rules, "-R", "-a", anchor(p.cfg), "-f", "-"); err != nil {
+	if err = loadAnchor(p, rules); err != nil {
 		return err
 	}
 	// Save the kernel's expanded representation for subsequent drift checks.
@@ -243,7 +255,7 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 		err = disconnectPFStates(p, peers, block)
 	}
 	if err != nil {
-		_, undo := runPF(p.store.lock, f.rules, "-R", "-a", anchor(p.cfg), "-f", "-")
+		undo := loadAnchor(p, f.rules)
 		return errors.Join(err, undo)
 	}
 	f.rules, f.readback = rules, canonical
