@@ -139,7 +139,11 @@ func damageGuard(t *testing.T, g tunx.Guard) {
 			t.Fatal(err)
 		}
 		if ok, err := ng.firewall.intact(ng.p); err != nil || !ok {
-			t.Fatal("PF repair incomplete", ok, err)
+			root, _ := pf("-s", "rules")
+			info, _ := pf("-s", "info")
+			held, _ := hasPFToken(ng.p.log.Firewall.Token)
+			actual, _ := anchorRules(ng.p.cfg)
+			t.Fatalf("PF repair incomplete %v %v\ntoken held %v\ninfo:\n%s\nroot:\n%s\nanchor:\n%s\nwant:\n%s", ok, err, held, info, root, actual, ng.firewall.readback)
 		}
 	}
 	if _, err := runPF(nil, "pass out all no state\n", "-a", anchor(ng.p.cfg), "-R", "-f", "-"); err != nil {
@@ -327,5 +331,43 @@ func TestPFAnchorReadback(t *testing.T) {
 		if err != nil || !strings.Contains(back, "block drop out quick") || !strings.Contains(back, "198.18.0.1") {
 			t.Fatalf("block %v readback %q %v", block, back, err)
 		}
+	}
+}
+
+func TestDiagLoopbackRoute6(t *testing.T) {
+	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
+		t.Skip("requires a disposable elevated CI runner")
+	}
+	lo, err := interfaceID("lo0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := ciPolicy()
+	path := nativeRoute{Link: lo, Dst: netip.MustParsePrefix("2001:db8:90::20/124")}
+	host := nativeRoute{Link: lo, Dst: netip.MustParsePrefix("2001:db8:90::21/128")}
+	t.Logf("add path %v", changeRoute(path, true, cfg.Table+1))
+	defer func() { t.Logf("del path %v", changeRoute(path, false, cfg.Table+1)) }()
+	t.Logf("add host %v", changeRoute(host, true, cfg.Table))
+	defer func() { t.Logf("del host %v", changeRoute(host, false, cfg.Table)) }()
+	rib, err := unix.SysctlRaw("net", unix.AF_ROUTE, 0, unix.AF_INET6, unix.NET_RT_DUMP, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for len(rib) >= unix.SizeofRtMsghdr {
+		size := int(binary.NativeEndian.Uint16(rib))
+		m := rib[:size]
+		rib = rib[size:]
+		if strings.Contains(fmt.Sprintf("%x", m), "20010db8009000000000000000000") {
+			t.Logf("raw flags %#x addrs %#x idx %d rmx %d: %x", binary.NativeEndian.Uint32(m[8:]), binary.NativeEndian.Uint32(m[12:]), binary.NativeEndian.Uint16(m[4:]), binary.NativeEndian.Uint32(m[44:]), m[unix.SizeofRtMsghdr:])
+		}
+	}
+	for _, v4 := range []bool{false} {
+		table, err := readTable(v4, cfg.Table)
+		for k, v := range table {
+			if k.Dst.Overlaps(path.Dst) {
+				t.Logf("row %+v %+v", k, v)
+			}
+		}
+		t.Logf("readTable err %v", err)
 	}
 }
