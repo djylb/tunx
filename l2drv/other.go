@@ -21,4 +21,4 @@ func openTAP(_ tunx.TapConfig) (tunx.Device, error) {
 
 func openUplink(_ Config, _ netip.Prefix) (tunx.Uplink, error) { return nil, tunx.ErrNoDriver }
 
-func sweepMacvlans(Config) error { return tunx.ErrNoDriver }
+func sweepMacvlans(_ Config) error { return tunx.ErrNoDriver }

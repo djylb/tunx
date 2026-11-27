@@ -17,7 +17,7 @@ func TestRouteConfig(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	invalid := []tunx.RouteConfig{}
+	var invalid []tunx.RouteConfig
 	for _, table := range []uint32{0, 253, 254, 255} {
 		c := good
 		c.Table = table

@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"testing"
+
+	"github.com/djylb/tunx"
 )
 
 type fakeOps struct {
@@ -121,7 +123,10 @@ func TestPartialRemovalRetryAndStaleVersion(t *testing.T) {
 	}
 	o.fail = map[string]bool{"-r 198.51.100.0/24": true, "-a 192.0.2.2/24": true}
 	got, err := s.Set(o, 2, addrs[1:], routes[1:])
-	if err == nil || got.V4 != 0 || got.V6 != 2 || len(s.routes) != 2 || len(s.addrs) != 2 {
+	if err == nil {
+		t.Fatalf("partial removal reported success: %+v", got)
+	}
+	if got != (tunx.Applied{V6: 2}) || len(s.routes) != 2 || len(s.addrs) != 2 {
 		t.Fatalf("partial %+v %v", got, err)
 	}
 	o.log = nil
@@ -136,7 +141,11 @@ func TestPartialRemovalRetryAndStaleVersion(t *testing.T) {
 		t.Fatalf("retry changed other family: %v", o.log)
 	}
 	o.state.Addresses[addrs[1]] = false
-	if got, err = s.Set(o, 2, addrs[1:], routes[1:]); err == nil || got.V6 != 0 || got.V4 != 2 {
+	got, err = s.Set(o, 2, addrs[1:], routes[1:])
+	if err == nil {
+		t.Fatalf("tentative address reported success: %+v", got)
+	}
+	if got != (tunx.Applied{V4: 2}) {
 		t.Fatalf("tentative address %+v %v", got, err)
 	}
 }
