@@ -98,7 +98,7 @@ func flushAnchor(p *policy) (int, error) {
 func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 	tag := "tunx_" + strconv.FormatUint(uint64(p.cfg.PriorityBase), 10)
 	var b strings.Builder
-	fmt.Fprintf(&b, "pass out on lo0 all no state tag %s\n", tag)
+	_, _ = fmt.Fprintf(&b, "pass out on lo0 all no state tag %s\n", tag)
 	for _, id := range sortedLinks(p) {
 		name := p.links[id].name
 		// Only identifiers suitable for the PF grammar may enter a rule.
@@ -108,18 +108,18 @@ func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 				return "", errors.New("tunx: invalid PF interface name")
 			}
 		}
-		fmt.Fprintf(&b, "pass out on %s all no state tag %s\n", name, tag)
+		_, _ = fmt.Fprintf(&b, "pass out on %s all no state tag %s\n", name, tag)
 	}
 	for _, peer := range peers {
-		fmt.Fprintf(&b, "pass out proto { tcp udp } from any to %s port = %d user = %d no state tag %s\n", peer.Addr(), peer.Port(), os.Geteuid(), tag)
+		_, _ = fmt.Fprintf(&b, "pass out proto { tcp udp } from any to %s port = %d user = %d no state tag %s\n", peer.Addr(), peer.Port(), os.Geteuid(), tag)
 	}
 	if block {
-		fmt.Fprintf(&b, "pass out inet6 proto 58 all icmp6-type { 133 134 135 136 } no state tag %s\n", tag)
-		fmt.Fprintf(&b, "pass out inet proto udp from any port 67:68 to any port 67:68 no state tag %s\n", tag)
-		fmt.Fprintf(&b, "pass out inet6 proto udp from any port 546:547 to any port 546:547 no state tag %s\n", tag)
-		fmt.Fprintf(&b, "block drop out quick all ! tagged %s\n", tag)
+		_, _ = fmt.Fprintf(&b, "pass out inet6 proto 58 all icmp6-type { 133 134 135 136 } no state tag %s\n", tag)
+		_, _ = fmt.Fprintf(&b, "pass out inet proto udp from any port 67:68 to any port 67:68 no state tag %s\n", tag)
+		_, _ = fmt.Fprintf(&b, "pass out inet6 proto udp from any port 546:547 to any port 546:547 no state tag %s\n", tag)
+		_, _ = fmt.Fprintf(&b, "block drop out quick all ! tagged %s\n", tag)
 	} else {
-		fmt.Fprintf(&b, "block drop out quick proto { tcp udp } from any to any port = 53 ! tagged %s\n", tag)
+		_, _ = fmt.Fprintf(&b, "block drop out quick proto { tcp udp } from any to any port = 53 ! tagged %s\n", tag)
 	}
 	return b.String(), nil
 }

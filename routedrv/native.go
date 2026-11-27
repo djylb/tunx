@@ -247,7 +247,10 @@ func (r *nativeRouter) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 n
 	}
 	r.plan, r.version = plan, version
 	check, err := r.check()
-	return check.Applied, err
+	if err != nil {
+		return tunx.Applied{}, err
+	}
+	return check.Applied, nil
 }
 
 func (r *nativeRouter) Routes() (tunx.RouteCheck, error) {
