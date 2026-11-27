@@ -55,8 +55,8 @@ func restoreFilterHook() error {
 	} // DIOCBEGINADDRS
 	rule.action, rule.poolTicket = 1, pool.ticket // PF_CHANGE_ADD_HEAD
 	copy(rule.call[:], "tunx/*")
-	binary.NativeEndian.PutUint32(rule.body[796:], math.MaxUint32) // rtableid unset
-	return pfIO(fd, 26, &rule)                                     // DIOCCHANGERULE
+	// Darwin's rtableid is an interface scope; zero (IFSCOPE_NONE) is unset.
+	return pfIO(fd, 26, &rule) // DIOCCHANGERULE
 }
 
 // Both DIOCGETSTATES and DIOCGETSTARTERS take a byte length and a buffer.

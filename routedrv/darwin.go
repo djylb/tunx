@@ -135,7 +135,10 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 		m := rib[:size]
 		rib = rib[size:]
 		flags := endian.Uint32(m[8:])
-		if flags&unix.RTF_UP == 0 || flags&(unix.RTF_WASCLONED|unix.RTF_LLINFO) != 0 {
+		// Skip neighbour cache entries. The kernel also sets RTF_LLINFO on
+		// static IPv6 host routes to an on-link interface such as lo0.
+		owned := flags&(unix.RTF_STATIC|unix.RTF_PROTO1) == unix.RTF_STATIC|unix.RTF_PROTO1
+		if flags&unix.RTF_UP == 0 || flags&unix.RTF_WASCLONED != 0 || flags&unix.RTF_LLINFO != 0 && !owned {
 			continue
 		}
 		var a [unix.RTAX_MAX][]byte
