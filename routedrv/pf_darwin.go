@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -15,7 +16,10 @@ import (
 	"github.com/djylb/tunx"
 )
 
-type firewall struct{ rules string }
+type firewall struct{ rules, readback string }
+type firewallJournal struct {
+	Token uint64 `json:"token"`
+}
 
 func pf(args ...string) (string, error) {
 	return runPF(nil, "", args...)
@@ -60,14 +64,33 @@ func flushAnchor(p *policy) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if strings.TrimSpace(rules) == "" {
-		return 0, nil
+	count := 0
+	if strings.TrimSpace(rules) != "" {
+		if _, err = runPF(p.store.lock, "", "-a", anchor(p.cfg), "-F", "rules"); err != nil {
+			return 0, err
+		}
+		count = len(strings.Split(strings.TrimSpace(rules), "\n"))
 	}
-	_, err = runPF(p.store.lock, "", "-a", anchor(p.cfg), "-F", "rules")
+	// pfctl writes its receipt directly to the locked file. It survives a
+	// process exit between kernel enablement and the next JSON journal write.
+	token, err := tokenReceipt(p.store.lock)
 	if err != nil {
-		return 0, err
+		return count, err
 	}
-	return len(strings.Split(strings.TrimSpace(rules), "\n")), nil
+	if token == 0 {
+		token = p.log.Firewall.Token
+	}
+	held, err := hasPFToken(token)
+	if err != nil {
+		return count, err
+	}
+	if held {
+		if _, err = runPF(p.store.lock, "", "-X", strconv.FormatUint(token, 10)); err != nil {
+			return count, err
+		}
+	}
+	p.log.Firewall.Token = 0
+	return count, p.store.lock.Truncate(0)
 }
 
 // The first root filter hook dispatches to tunx policies. A non-quick
@@ -91,6 +114,9 @@ func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 		fmt.Fprintf(&b, "pass out proto { tcp udp } from any to %s port = %d user = %d no state tag %s\n", peer.Addr(), peer.Port(), os.Geteuid(), tag)
 	}
 	if block {
+		fmt.Fprintf(&b, "pass out inet6 proto 58 all icmp6-type { 133 134 135 136 } no state tag %s\n", tag)
+		fmt.Fprintf(&b, "pass out inet proto udp from any port 67:68 to any port 67:68 no state tag %s\n", tag)
+		fmt.Fprintf(&b, "pass out inet6 proto udp from any port 546:547 to any port 546:547 no state tag %s\n", tag)
 		fmt.Fprintf(&b, "block drop out quick all ! tagged %s\n", tag)
 	} else {
 		fmt.Fprintf(&b, "block drop out quick proto { tcp udp } from any to any port = 53 ! tagged %s\n", tag)
@@ -109,20 +135,84 @@ func hasFilterHook(rules string) bool {
 	return false
 }
 
-func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error {
+func (f *firewall) intact(p *policy) (bool, error) {
 	status, err := pf("-s", "info")
+	if err != nil || !strings.Contains(status, "Status: Enabled") {
+		return false, err
+	}
+	held, err := hasPFToken(p.log.Firewall.Token)
+	if err != nil || !held {
+		return false, err
+	}
+	root, err := pf("-s", "rules")
+	if err != nil || !hasFilterHook(root) {
+		return false, err
+	}
+	actual, err := anchorRules(p.cfg)
+	return actual != "" && actual == f.readback, err
+}
+
+func enablePF(p *policy) error {
+	held, err := hasPFToken(p.log.Firewall.Token)
+	if err != nil || held {
+		return err
+	}
+	lock := p.store.lock
+	if err = lock.Truncate(0); err != nil {
+		return err
+	}
+	if _, err = lock.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/sbin/pfctl", "-E")
+	cmd.Stdout, cmd.Stderr = lock, lock
+	if err = cmd.Run(); err != nil {
+		return fmt.Errorf("pfctl -E: %w", err)
+	}
+	token, err := tokenReceipt(lock)
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(status, "Status: Enabled") {
-		return errors.New("tunx: enable PF before opening the exit guard")
+	if token == 0 {
+		return errors.New("tunx: pfctl -E did not return a reference token")
 	}
+	p.log.Firewall.Token = token
+	return p.save()
+}
+
+func tokenReceipt(lock *os.File) (uint64, error) {
+	stat, err := lock.Stat()
+	if err != nil {
+		return 0, err
+	}
+	output, err := io.ReadAll(io.NewSectionReader(lock, 0, stat.Size()))
+	if err != nil {
+		return 0, err
+	}
+	for line := range strings.SplitSeq(string(output), "\n") {
+		value, ok := strings.CutPrefix(strings.TrimSpace(line), "Token")
+		if !ok {
+			continue
+		}
+		return strconv.ParseUint(strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(value), ":")), 10, 64)
+	}
+	return 0, nil
+}
+
+func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error {
 	root, err := pf("-s", "rules")
 	if err != nil {
 		return err
 	}
 	if !hasFilterHook(root) {
-		return errors.New(`tunx: the first PF filter rule must be anchor "tunx/*"`)
+		if !p.log.Anchor {
+			return errors.New(`tunx: the first PF filter rule must be anchor "tunx/*"`)
+		}
+		if err = restoreFilterHook(); err != nil {
+			return err
+		}
 	}
 	rules, err := pfRules(p, peers, block)
 	if err != nil {
@@ -142,37 +232,25 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 			return err
 		}
 	}
+	if err = enablePF(p); err != nil {
+		return err
+	}
 	if _, err = runPF(p.store.lock, rules, "-R", "-a", anchor(p.cfg), "-f", "-"); err != nil {
 		return err
 	}
-	// PF consults states before filter rules. A floating or physical-link
-	// state could otherwise bypass a newly enabled block. Leave these states
-	// to their owner and restore the previous rules if a conflict is live.
-	states, err := pf("-s", "states")
+	// Save the kernel's expanded representation for subsequent drift checks.
+	canonical, err := anchorRules(p.cfg)
+	if err == nil && strings.TrimSpace(canonical) == "" {
+		err = errors.New("tunx: PF anchor missing after replacement")
+	}
 	if err == nil {
-		for line := range strings.SplitSeq(strings.TrimSpace(states), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 0 || fields[0] == "lo0" {
-				continue
-			}
-			onTunnel := false
-			for _, r := range p.links {
-				if fields[0] == r.name {
-					onTunnel = true
-					break
-				}
-			}
-			if !onTunnel && (block || strings.Contains(line, ":53 ") || strings.Contains(line, "[53]")) {
-				err = errors.New("tunx: a pre-existing PF state can bypass the requested guard")
-				break
-			}
-		}
+		err = disconnectPFStates(p, peers, block)
 	}
 	if err != nil {
 		_, undo := runPF(p.store.lock, f.rules, "-R", "-a", anchor(p.cfg), "-f", "-")
 		return errors.Join(err, undo)
 	}
-	f.rules = rules
+	f.rules, f.readback = rules, canonical
 	return nil
 }
 func (*firewall) close(p *policy) error {

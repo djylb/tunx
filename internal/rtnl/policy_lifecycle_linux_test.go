@@ -5,6 +5,7 @@ package rtnl
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"testing"
 
@@ -84,7 +85,7 @@ func TestClaimSweepInNetns(t *testing.T) {
 			return err
 		}
 		otherCfg := testConfig(106, 107, 1, 1)
-		if _, err := Claim(otherCfg); err == nil {
+		if _, err := Claim(otherCfg); !errors.Is(err, fs.ErrExist) {
 			release()
 			return errors.New("a second claim was granted")
 		}

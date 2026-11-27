@@ -40,9 +40,9 @@ jobs:
       - name: exercise Linux drivers in private network namespaces
         if: runner.os == 'Linux'
         run: |
-          for pkg in l2drv routedrv tundrv; do
-            go test -race -c -o "$RUNNER_TEMP/$pkg.test" "./$pkg"
-            sudo unshare --net "$RUNNER_TEMP/$pkg.test" -test.v -test.timeout=90s
+          for pkg in l2drv routedrv tundrv internal/rtnl; do
+            go test -race -c -o "$RUNNER_TEMP/${pkg##*/}.test" "./$pkg"
+            sudo unshare --net "$RUNNER_TEMP/${pkg##*/}.test" -test.v -test.timeout=90s
           done
 
   native-routing:

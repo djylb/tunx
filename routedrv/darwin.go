@@ -30,8 +30,8 @@ func interfaceID(name string) (uint64, error) {
 }
 
 func bindSocket(_ tunx.RouteConfig, network string, index int, conn syscall.RawConn) error {
-	if index <= 0 {
-		return unix.EINVAL
+	if index <= 0 || uint64(index) > 0xffffffff {
+		return fmt.Errorf("tunx: invalid physical uplink index %d: %w", index, unix.EINVAL)
 	}
 	v4, err := ipVersion(network)
 	if err != nil {
@@ -41,7 +41,11 @@ func bindSocket(_ tunx.RouteConfig, network string, index int, conn syscall.RawC
 	if v4 {
 		level, opt = unix.IPPROTO_IP, unix.IP_BOUND_IF
 	}
-	return socketOption(conn, func(fd uintptr) error { return unix.SetsockoptInt(int(fd), level, opt, index) })
+	err = socketOption(conn, func(fd uintptr) error { return unix.SetsockoptInt(int(fd), level, opt, index) })
+	if err != nil {
+		return fmt.Errorf("tunx: bind %s socket to uplink index %d: %w", network, index, err)
+	}
+	return nil
 }
 
 type policyStore struct {
@@ -65,11 +69,14 @@ func lockPolicy(base uint32) (policyStore, error) {
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
 		_ = root.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return policyStore{}, fmt.Errorf("tunx: policy %d is claimed: %w", base, fs.ErrExist)
+		}
 		return policyStore{}, err
 	}
 	return policyStore{root, f, path + ".json"}, nil
 }
-func (s policyStore) close()                { _ = s.lock.Close(); _ = s.root.Close() }
+func (s policyStore) close() error          { return errors.Join(s.lock.Close(), s.root.Close()) }
 func (s policyStore) read() ([]byte, error) { return s.root.ReadFile(s.path) }
 func (s policyStore) write(b []byte) error {
 	path := s.path + ".new"
@@ -180,7 +187,7 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 		}
 		direct := len(gw) >= 4 && gw[1] == unix.AF_LINK && uint64(endian.Uint16(gw[2:])) == row.Link
 		marked := flags&(unix.RTF_STATIC|unix.RTF_PROTO1) == unix.RTF_STATIC|unix.RTF_PROTO1 && endian.Uint32(m[44:]) == marker && (direct || row.Gateway.IsValid()) && flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) == 0
-		table[row] = observedRoute{marked: marked, localDelivery: dst.IsLoopback() || flags&(unix.RTF_LOCAL|unix.RTF_BROADCAST|unix.RTF_MULTICAST) != 0}
+		table[row] = observedRoute{marked: marked, unreachable: flags&(unix.RTF_REJECT|unix.RTF_BLACKHOLE) != 0, localDelivery: dst.IsLoopback() || flags&(unix.RTF_LOCAL|unix.RTF_BROADCAST|unix.RTF_MULTICAST) != 0}
 	}
 	return table, nil
 }
@@ -347,3 +354,5 @@ func scopeDefaults(p *policy, v4 bool, before routeTable, want map[nativeRoute]b
 		}
 	}
 }
+
+func pathMetric(_ nativeRoute, obs observedRoute) (uint64, error) { return uint64(obs.metric), nil }

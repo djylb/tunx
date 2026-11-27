@@ -5,7 +5,9 @@ package rtnl
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
+	"net/netip"
 	"slices"
 	"sync"
 
@@ -24,7 +26,7 @@ func Claim(c tunx.RouteConfig) (release func(), err error) {
 	if err := unix.Bind(fd, &unix.SockaddrUnix{Name: "@" + name}); err != nil {
 		_ = unix.Close(fd)
 		if errors.Is(err, unix.EADDRINUSE) {
-			return nil, fmt.Errorf("tunx: routing policy %s is held by another running instance", name)
+			return nil, fmt.Errorf("tunx: routing policy %s is held by another running instance: %w", name, fs.ErrExist)
 		}
 		return nil, err
 	}
@@ -133,12 +135,18 @@ func dump(fd int, get, want uint16, fam uint8) ([][]byte, error) {
 // user and removed by its last, so one Router's removal never takes
 // another's rule away. One Rules serves all Routers of a table.
 type Rules struct {
-	mu sync.Mutex
-	n  map[ruleKey]int
+	mu          sync.Mutex
+	routers     map[*Router]bool
+	peers       []netip.AddrPort
+	hosts       policyState
+	initialized bool
+	n           map[ruleKey]int
 }
 
 // NewRules returns an empty rule count.
-func NewRules() *Rules { return &Rules{n: map[ruleKey]int{}} }
+func NewRules() *Rules {
+	return &Rules{n: map[ruleKey]int{}, routers: make(map[*Router]bool), hosts: policyState{owned: make(map[policyRoute]bool)}}
+}
 
 type ruleKey struct {
 	prio, table, mark, mask uint32
@@ -151,8 +159,6 @@ type ruleKey struct {
 // first); a present rule on the first add is taken (the Claim holder
 // swept the band: it can only be this process's).
 func (rs *Rules) acquire(fd int, k ruleKey) error {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
 	if rs.n[k] == 0 {
 		if err := k.request(fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
 			return err
@@ -164,8 +170,6 @@ func (rs *Rules) acquire(fd int, k ruleKey) error {
 
 // release drops one user of rule k, removing it with the last.
 func (rs *Rules) release(fd int, k ruleKey) error {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
 	switch rs.n[k] {
 	case 0:
 		return nil

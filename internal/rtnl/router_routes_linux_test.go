@@ -97,3 +97,54 @@ func TestRouterRoutesInNetns(t *testing.T) {
 		return nil
 	})
 }
+
+// An exact IPv6 via route must change into a /128 throw and back. A foreign
+// route occupying a new endpoint's key makes rotation fail in the kernel.
+func TestPeerHostRollbackInNetns(t *testing.T) {
+	testkit.InNetns(t, func() error {
+		f, link, err := newTAP("peer-v6")
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		if err = LinkUp(link.Index); err != nil {
+			return err
+		}
+		cfg := testConfig(116, 117, 1, 1)
+		first := netip.MustParseAddrPort("[2001:db8:44::1]:443")
+		second := netip.MustParseAddrPort("[2001:db8:44::2]:443")
+		host := func(a netip.AddrPort) policyRoute {
+			return policyRoute{dst: netip.PrefixFrom(a.Addr(), 128), throw: true}
+		}
+		cfg.TransportPeers = []netip.AddrPort{first}
+		r, err := OpenRouter(link.Name, cfg, NewRules())
+		if err != nil {
+			return err
+		}
+		defer func() { _ = r.Close() }()
+		if _, err = r.Set(1, []netip.Prefix{netip.MustParsePrefix("2001:db8:44::/64"), host(first).dst}, nil, netip.Addr{}, netip.Addr{}); err != nil {
+			return err
+		}
+		if err = r.route(unix.RTM_NEWROUTE, host(second).dst, netip.Addr{}, true); err != nil {
+			return err
+		}
+		if err = r.SetTransportPeers([]netip.AddrPort{second}); !errors.Is(err, unix.EEXIST) {
+			return fmt.Errorf("expected peer collision: %w", err)
+		}
+		snapshot, err := r.snapshot(unix.AF_INET6)
+		if err != nil || !snapshot.routes[host(first)] || !snapshot.routes[host(second)] {
+			return fmt.Errorf("rollback removed a host exception: %w", err)
+		}
+		if err = r.route(unix.RTM_DELROUTE, host(second).dst, netip.Addr{}, true); err != nil {
+			return err
+		}
+		if err = r.SetTransportPeers([]netip.AddrPort{second}); err != nil {
+			return err
+		}
+		snapshot, err = r.snapshot(unix.AF_INET6)
+		if err != nil || snapshot.routes[host(first)] || !snapshot.routes[policyRoute{dst: host(first).dst}] || !snapshot.routes[host(second)] {
+			return fmt.Errorf("rotated IPv6 routes: %+v, %w", snapshot, err)
+		}
+		return nil
+	})
+}

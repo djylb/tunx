@@ -210,6 +210,9 @@ type Router interface {
 	// (through gw4/gw6 for their family when valid, else as device
 	// routes), throw ranges fall back to the host's routes.
 	Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (Applied, error)
+	// SetTransportPeers replaces the transport endpoints for the routing policy
+	// and its guard. A failed update restores the previous desired endpoints.
+	SetTransportPeers(peers []netip.AddrPort) error
 	// Routes reads the installed policy back from the system, installs
 	// again what someone else removed, and reports it with the host's
 	// specific main-table routes that overlap a via range. The
@@ -257,8 +260,9 @@ type RouteConfig struct {
 	PriorityBase      uint32
 	Mark              Mark
 	TunnelLocal       bool
-	// TransportPeers permits TCP and UDP transport to these exact endpoints
-	// through the macOS and Windows exit guard. Linux uses the socket mark.
+	// TransportPeers identifies the TCP and UDP endpoints that carry the tunnel.
+	// Covered endpoints get host route exceptions. macOS and Windows also
+	// permit them through the exit guard. Linux uses the socket mark.
 	TransportPeers []netip.AddrPort
 	// Report receives guard repairs and errors. It may be nil.
 	Report func(restored int, err error)
@@ -294,7 +298,9 @@ type RouterFunc func(name string) (Router, error)
 
 // Guard protects DNS and optionally all host egress. Linux captures DNS with
 // routing rules. macOS and Windows block DNS on other interfaces, with
-// exceptions for the configured transport peers.
+// exceptions for the configured transport peers. On macOS, any process with
+// the guard's effective UID can reach those endpoints, including all root
+// processes when the guard runs as root.
 type Guard interface {
 	// SetBlock turns the kill switch on or off while DNS protection
 	// stays in place (make before break). A failure leaves the

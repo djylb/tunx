@@ -5,9 +5,11 @@ package routedrv
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"runtime"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 
@@ -15,17 +17,24 @@ import (
 )
 
 var (
-	wfp           = windows.NewLazySystemDLL("fwpuclnt.dll")
-	engineOpen    = wfp.NewProc("FwpmEngineOpen0")
-	appIDFromFile = wfp.NewProc("FwpmGetAppIdFromFileName0")
-	freeWFP       = wfp.NewProc("FwpmFreeMemory0")
-	engineClose   = wfp.NewProc("FwpmEngineClose0")
-	txnBegin      = wfp.NewProc("FwpmTransactionBegin0")
-	txnCommit     = wfp.NewProc("FwpmTransactionCommit0")
-	txnAbort      = wfp.NewProc("FwpmTransactionAbort0")
-	sublayerAdd   = wfp.NewProc("FwpmSubLayerAdd0")
-	filterAdd     = wfp.NewProc("FwpmFilterAdd0")
-	filterDelete  = wfp.NewProc("FwpmFilterDeleteById0")
+	wfp            = windows.NewLazySystemDLL("fwpuclnt.dll")
+	engineOpen     = wfp.NewProc("FwpmEngineOpen0")
+	appIDFromFile  = wfp.NewProc("FwpmGetAppIdFromFileName0")
+	freeWFP        = wfp.NewProc("FwpmFreeMemory0")
+	engineClose    = wfp.NewProc("FwpmEngineClose0")
+	txnBegin       = wfp.NewProc("FwpmTransactionBegin0")
+	txnCommit      = wfp.NewProc("FwpmTransactionCommit0")
+	txnAbort       = wfp.NewProc("FwpmTransactionAbort0")
+	providerAdd    = wfp.NewProc("FwpmProviderAdd0")
+	providerDelete = wfp.NewProc("FwpmProviderDeleteByKey0")
+	sublayerDelete = wfp.NewProc("FwpmSubLayerDeleteByKey0")
+	enumCreate     = wfp.NewProc("FwpmFilterCreateEnumHandle0")
+	enumFilters    = wfp.NewProc("FwpmFilterEnum0")
+	enumDestroy    = wfp.NewProc("FwpmFilterDestroyEnumHandle0")
+	getFilter      = wfp.NewProc("FwpmFilterGetById0")
+	sublayerAdd    = wfp.NewProc("FwpmSubLayerAdd0")
+	filterAdd      = wfp.NewProc("FwpmFilterAdd0")
+	filterDelete   = wfp.NewProc("FwpmFilterDeleteById0")
 )
 
 // SDK identifiers from fwpmu.h.
@@ -53,26 +62,17 @@ type displayData struct {
 	name *uint16
 	_    *uint16 // description
 }
-type wfpSession struct {
-	_       windows.GUID // session key
-	display displayData
-	flags   uint32
-	_, _    uint32 // transaction timeout, PID
-	_       *windows.SID
-	_       *uint16 // username
-	_       int32   // kernelMode
-}
 type byteBlob struct {
 	_ uint32 // size
 	_ *byte  // data
 }
 type sublayer struct {
-	key     windows.GUID
-	display displayData
-	_       uint32        // flags
-	_       *windows.GUID // provider
-	_       byteBlob      // provider data
-	weight  uint16
+	key      windows.GUID
+	display  displayData
+	flags    uint16
+	provider *windows.GUID
+	_        byteBlob // provider data
+	weight   uint16
 }
 type wfpValue struct {
 	typ   uint32
@@ -86,9 +86,9 @@ type condition struct {
 type wfpFilter struct {
 	_          windows.GUID // filter key
 	display    displayData
-	_          uint32        // flags
-	_          *windows.GUID // provider
-	_          byteBlob      // provider data
+	flags      uint32
+	provider   *windows.GUID
+	_          byteBlob // provider data
 	layer, sub windows.GUID
 	weight     wfpValue
 	count      uint32
@@ -98,8 +98,8 @@ type wfpFilter struct {
 	_          uint32       // context union alignment
 	context    windows.GUID
 	_          *windows.GUID // reserved
-	_          uint64        // filter ID
-	_          wfpValue      // effective weight
+	id         uint64
+	_          wfpValue // effective weight
 }
 
 const (
@@ -112,71 +112,230 @@ const (
 	fwpPermit      = 0x1002
 )
 
-type firewall struct {
-	engine windows.Handle
-	sub    windows.GUID
-	ids    []uint64
-	name   *uint16
+type provider struct {
+	key     windows.GUID
+	display displayData
+	flags   uint32
+	_       byteBlob
+	service *uint16
 }
 
-func (f *firewall) open() error {
-	var err error
-	f.sub, err = windows.GenerateGUID()
-	if err != nil {
-		return err
-	}
-	f.name, err = windows.UTF16PtrFromString("tunx exit guard")
-	if err != nil {
-		return err
-	}
-	session := wfpSession{display: displayData{name: f.name}, flags: 1}                                          // FWPM_SESSION_FLAG_DYNAMIC
-	code, _, _ := engineOpen.Call(0, 10, 0, uintptr(winip.Pointer(&session)), uintptr(winip.Pointer(&f.engine))) // RPC_C_AUTHN_WINNT
-	if err = winStatus(code); err != nil {
-		return err
-	}
-	sub := sublayer{key: f.sub, display: session.display, weight: 0xffff}
-	code, _, _ = sublayerAdd.Call(uintptr(f.engine), uintptr(winip.Pointer(&sub)), 0)
-	return winStatus(code)
+type firewallJournal struct {
+	Provider string `json:"provider"`
+	Sublayer string `json:"sublayer"`
 }
 
-// A transaction replaces both address families and all exceptions together.
-// Soft permits only override the block in our private sublayer.
-func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) (err error) {
-	if f.engine == 0 {
-		if err = f.open(); err != nil {
-			return err
-		}
-	}
-	h := uintptr(f.engine)
-	code, _, _ := txnBegin.Call(h, 0)
-	if err = winStatus(code); err != nil {
+type wfpKeys struct {
+	Provider windows.GUID
+	Sublayer windows.GUID
+}
+
+func firewallKeys(base uint32) wfpKeys {
+	providerKey := guid("00000000-fac3-48fe-910d-cd2ea20ab017")
+	subKey := guid("00000000-f8a7-482a-a70f-d8c5d1719f88")
+	providerKey.Data1, subKey.Data1 = base, base
+	return wfpKeys{providerKey, subKey}
+}
+
+func (keys wfpKeys) journal() firewallJournal {
+	return firewallJournal{keys.Provider.String(), keys.Sublayer.String()}
+}
+
+type firewall struct{ ids []uint64 }
+
+func withEngine(fn func(uintptr) error) (err error) {
+	var h windows.Handle
+	code, _, _ := engineOpen.Call(0, 10, 0, 0, uintptr(winip.Pointer(&h)))
+	if err = winStatus(engineOpen.Name, code); err != nil {
 		return err
 	}
 	defer func() {
-		if err != nil {
+		code, _, _ = engineClose.Call(uintptr(h))
+		err = errors.Join(err, winStatus(engineClose.Name, code))
+	}()
+	return fn(uintptr(h))
+}
+
+func transaction(h uintptr, fn func() error) (err error) {
+	code, _, _ := txnBegin.Call(h, 0)
+	if err = winStatus(txnBegin.Name, code); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
 			code, _, _ = txnAbort.Call(h)
-			err = errors.Join(err, winStatus(code))
+			err = errors.Join(err, winStatus(txnAbort.Name, code))
 		}
 	}()
-	for _, id := range f.ids {
-		code, _, _ = filterDelete.Call(h, uintptr(id))
-		if err = winStatus(code); err != nil {
-			return err
+	if err = fn(); err != nil {
+		return err
+	}
+	code, _, _ = txnCommit.Call(h)
+	committed = code == 0
+	return winStatus(txnCommit.Name, code)
+}
+
+func (f *firewall) intact(p *policy) (bool, error) {
+	keys := firewallKeys(p.cfg.PriorityBase)
+	ok := len(f.ids) > 0
+	err := withEngine(func(h uintptr) error {
+		for _, id := range f.ids {
+			var rule *wfpFilter
+			code, _, _ := getFilter.Call(h, uintptr(id), uintptr(winip.Pointer(&rule)))
+			if code == uintptr(windows.FWP_E_FILTER_NOT_FOUND) {
+				ok = false
+				break
+			}
+			if err := winStatus(getFilter.Name, code); err != nil {
+				return err
+			}
+			ok = rule.provider != nil && *rule.provider == keys.Provider && rule.sub == keys.Sublayer && rule.flags&0x21 == 1
+			_, _, _ = freeWFP.Call(uintptr(winip.Pointer(&rule)))
+			if !ok {
+				break
+			}
+		}
+		return nil
+	})
+	return ok, err
+}
+
+type enumTemplate struct {
+	provider *windows.GUID
+	_        windows.GUID
+	_, flags uint32
+	_        uintptr
+	_        uint32
+	_        uintptr
+	mask     uint32
+	_        uintptr
+}
+
+func removeFilters(h uintptr, keys wfpKeys) (count int, err error) {
+	template := enumTemplate{provider: &keys.Provider, flags: 16, mask: 0xffffffff} // INCLUDE_DISABLED
+	var e windows.Handle
+	code, _, _ := enumCreate.Call(h, uintptr(winip.Pointer(&template)), uintptr(winip.Pointer(&e)))
+	if code == uintptr(windows.FWP_E_PROVIDER_NOT_FOUND) {
+		return 0, nil
+	}
+	if err = winStatus(enumCreate.Name, code); err != nil {
+		return 0, err
+	}
+	defer func() {
+		result, _, _ := enumDestroy.Call(h, uintptr(e))
+		err = errors.Join(err, winStatus(enumDestroy.Name, result))
+	}()
+	for {
+		var page **wfpFilter
+		var n uint32
+		code, _, _ = enumFilters.Call(h, uintptr(e), 128, uintptr(winip.Pointer(&page)), uintptr(winip.Pointer(&n)))
+		if err = winStatus(enumFilters.Name, code); err != nil {
+			return count, err
+		}
+		for _, rule := range unsafe.Slice(page, n) { //nolint:gosec // G103: FwpmFilterEnum0 supplies a counted array valid until FwpmFreeMemory0.
+			if rule.sub != keys.Sublayer || rule.provider == nil || *rule.provider != keys.Provider {
+				continue
+			}
+			code, _, _ = filterDelete.Call(h, uintptr(rule.id))
+			if err = winStatus(filterDelete.Name, code); err != nil {
+				break
+			}
+			count++
+		}
+		if page != nil {
+			_, _, _ = freeWFP.Call(uintptr(winip.Pointer(&page)))
+		}
+		if n == 0 || err != nil {
+			return count, err
 		}
 	}
+}
+
+func removeObjects(h uintptr, keys wfpKeys) (int, error) {
+	count, err := removeFilters(h, keys)
+	if err != nil {
+		return 0, err
+	}
+	code, _, _ := sublayerDelete.Call(h, uintptr(winip.Pointer(&keys.Sublayer)))
+	if code != uintptr(windows.FWP_E_SUBLAYER_NOT_FOUND) && code != 0 {
+		return 0, winStatus(sublayerDelete.Name, code)
+	}
+	code, _, _ = providerDelete.Call(h, uintptr(winip.Pointer(&keys.Provider)))
+	if code != uintptr(windows.FWP_E_PROVIDER_NOT_FOUND) && code != 0 {
+		return 0, winStatus(providerDelete.Name, code)
+	}
+	return count, nil
+}
+
+func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error {
+	keys := firewallKeys(p.cfg.PriorityBase)
+	name, err := windows.UTF16PtrFromString("tunx exit guard")
+	if err != nil {
+		return err
+	}
+	// BFE re-enables persistent filters at startup for auto-start providers.
+	service, err := windows.UTF16PtrFromString("BFE")
+	if err != nil {
+		return err
+	}
+	var ids []uint64
+	return withEngine(func(h uintptr) error {
+		err := transaction(h, func() error {
+			if p.log.Anchor {
+				if keys.journal() != p.log.Firewall {
+					return fmt.Errorf("tunx: WFP journal does not match policy %d", p.cfg.PriorityBase)
+				}
+				if _, e := removeFilters(h, keys); e != nil {
+					return e
+				}
+			}
+			pr := provider{key: keys.Provider, display: displayData{name: name}, flags: 1, service: service}
+			code, _, _ := providerAdd.Call(h, uintptr(winip.Pointer(&pr)), 0)
+			if code != 0 && (!p.log.Anchor || code != uintptr(windows.FWP_E_ALREADY_EXISTS)) {
+				return winStatus(providerAdd.Name, code)
+			}
+			sub := sublayer{key: keys.Sublayer, display: pr.display, flags: 1, provider: &keys.Provider, weight: 0xffff}
+			code, _, _ = sublayerAdd.Call(h, uintptr(winip.Pointer(&sub)), 0)
+			if code != 0 && (!p.log.Anchor || code != uintptr(windows.FWP_E_ALREADY_EXISTS)) {
+				return winStatus(sublayerAdd.Name, code)
+			}
+			var e error
+			ids, e = installFilters(h, p, keys, name, peers, block)
+			if e != nil {
+				return e
+			}
+			if !p.log.Anchor {
+				p.log.Anchor, p.log.Firewall = true, keys.journal()
+				if e = p.save(); e != nil {
+					p.log.Anchor = false
+					return e
+				}
+			}
+			return nil
+		})
+		if err == nil {
+			f.ids = ids
+		}
+		return err
+	})
+}
+
+func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []netip.AddrPort, block bool) ([]uint64, error) {
+	var err error
 	var app *byteBlob
 	if len(peers) > 0 {
 		path, e := os.Executable()
 		if e != nil {
-			return e
+			return nil, e
 		}
 		path16, e := windows.UTF16PtrFromString(path)
 		if e != nil {
-			return e
+			return nil, e
 		}
-		code, _, _ = appIDFromFile.Call(uintptr(winip.Pointer(path16)), uintptr(winip.Pointer(&app)))
+		code, _, _ := appIDFromFile.Call(uintptr(winip.Pointer(path16)), uintptr(winip.Pointer(&app)))
 		if code != 0 {
-			return winStatus(code)
+			return nil, winStatus(appIDFromFile.Name, code)
 		}
 		defer func() { _, _, _ = freeWFP.Call(uintptr(winip.Pointer(&app))) }()
 	}
@@ -187,20 +346,20 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) (err e
 			if permit {
 				action, weight = fwpPermit, 15
 			}
-			filter := wfpFilter{display: displayData{name: f.name}, layer: layer, sub: f.sub, weight: wfpValue{fwpUint8, weight}, count: uint32(len(conds)), action: action}
+			filter := wfpFilter{display: displayData{name: name}, layer: layer, sub: keys.Sublayer, flags: 1, provider: &keys.Provider, weight: wfpValue{fwpUint8, weight}, count: uint32(len(conds)), action: action}
 			if len(conds) > 0 {
 				filter.conditions = &conds[0]
 			}
 			var id uint64
 			status, _, _ := filterAdd.Call(h, uintptr(winip.Pointer(&filter)), 0, uintptr(winip.Pointer(&id)))
 			if status != 0 {
-				return winStatus(status)
+				return winStatus(filterAdd.Name, status)
 			}
 			ids = append(ids, id)
 			return nil
 		}
 		if err = add(true, condition{conditionFlags, 6, wfpValue{fwpUint32, 1}}); err != nil {
-			return err
+			return nil, err
 		} // IS_LOOPBACK, FLAGS_ALL_SET
 		for _, link := range sortedLinks(p) {
 			var pin runtime.Pinner
@@ -208,7 +367,7 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) (err e
 			err = add(true, condition{localInterface, 0, wfpValue{fwpUint64, uintptr(winip.Pointer(&link))}})
 			pin.Unpin()
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		for _, peer := range peers {
@@ -234,7 +393,7 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) (err e
 			}
 			pin.Unpin()
 			if err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if block {
@@ -248,26 +407,38 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) (err e
 			}
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	code, _, _ = txnCommit.Call(h)
-	if err = winStatus(code); err != nil {
-		return err
-	}
-	f.ids = ids
-	return nil
+	return ids, nil
 }
 
-func (f *firewall) close(_ *policy) error {
-	if f.engine == 0 {
+func flushAnchor(p *policy) (int, error) {
+	if p.log.Firewall != firewallKeys(p.cfg.PriorityBase).journal() {
+		return 0, errors.New("tunx: WFP journal ownership mismatch")
+	}
+	var count int
+	err := withEngine(func(h uintptr) error {
+		return transaction(h, func() error {
+			var e error
+			count, e = removeObjects(h, firewallKeys(p.cfg.PriorityBase))
+			return e
+		})
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+func (f *firewall) close(p *policy) error {
+	if !p.log.Anchor {
 		return nil
 	}
-	code, _, _ := engineClose.Call(uintptr(f.engine))
-	if err := winStatus(code); err != nil {
+	if _, err := flushAnchor(p); err != nil {
 		return err
 	}
-	f.engine = 0
+	p.log.Anchor = false
 	f.ids = nil
-	return nil
+	return p.save()
 }

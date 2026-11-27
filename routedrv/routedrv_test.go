@@ -3,6 +3,8 @@ package routedrv
 import (
 	"errors"
 	"math"
+	"net/netip"
+	"slices"
 	"testing"
 
 	"github.com/djylb/tunx"
@@ -62,6 +64,27 @@ func TestRouteConfig(t *testing.T) {
 		}
 		if _, _, err := Claim(good); !errors.Is(err, tunx.ErrNoDriver) {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestClaimConfigurationIdentity(t *testing.T) {
+	callback := func(n *int) func(int, error) { return func(count int, _ error) { *n += count } }
+	cfg := tunx.RouteConfig{Table: 100, BlockTable: 101, PriorityBase: 1000, TunnelLocal: true, Mark: tunx.Mark{Value: 1, Mask: 1}, TransportPeers: []netip.AddrPort{netip.MustParseAddrPort("192.0.2.1:443")}, Report: callback(new(int))}
+	clone := cfg
+	clone.TransportPeers = slices.Clone(cfg.TransportPeers)
+	if !sameConfig(cfg, clone) {
+		t.Fatal("copied configuration rejected")
+	}
+	for _, change := range []func(*tunx.RouteConfig){
+		func(c *tunx.RouteConfig) { c.Table++ }, func(c *tunx.RouteConfig) { c.BlockTable++ }, func(c *tunx.RouteConfig) { c.PriorityBase++ },
+		func(c *tunx.RouteConfig) { c.Mark.Mask++ }, func(c *tunx.RouteConfig) { c.TunnelLocal = false },
+		func(c *tunx.RouteConfig) { c.TransportPeers = nil }, func(c *tunx.RouteConfig) { c.Report = callback(new(int)) },
+	} {
+		other := clone
+		change(&other)
+		if sameConfig(cfg, other) {
+			t.Fatal("accepted differing configuration")
 		}
 	}
 }

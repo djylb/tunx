@@ -11,8 +11,10 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/djylb/tunx"
 )
@@ -26,12 +28,15 @@ type nativeRoute struct {
 }
 
 type observedRoute struct {
+	metric        uint32
 	marked        bool
+	unreachable   bool
 	localDelivery bool // addresses delivered by the host stack before unicast routing
 }
 type routeTable map[nativeRoute]observedRoute
 
 type metricBackup struct {
+	GUID      string `json:"guid"`
 	Link      uint64 `json:"link"`
 	V4        bool   `json:"v4"`
 	Metric    uint32 `json:"metric"`
@@ -39,20 +44,23 @@ type metricBackup struct {
 }
 
 type journal struct {
-	Table   uint32         `json:"table"`
-	Routes  []nativeRoute  `json:"routes"`
-	Metrics []metricBackup `json:"metrics"`
-	Anchor  bool           `json:"anchor"`
+	Table    uint32          `json:"table"`
+	Routes   []nativeRoute   `json:"routes"`
+	Metrics  []metricBackup  `json:"metrics"`
+	Firewall firewallJournal `json:"firewall"`
+	Anchor   bool            `json:"anchor"`
 }
 
 type policy struct {
 	sync.Mutex
-	cfg      tunx.RouteConfig
-	store    policyStore
-	log      journal
-	links    map[uint64]*nativeRouter
-	guard    *nativeGuard
-	released bool
+	cfg            tunx.RouteConfig
+	writeJournal   func([]byte) error
+	store          policyStore
+	log            journal
+	links          map[uint64]*nativeRouter
+	guard          *nativeGuard
+	transportPeers []netip.AddrPort
+	released       bool
 }
 
 var claims = struct {
@@ -75,22 +83,38 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 	if err != nil {
 		return nil, Swept{}, err
 	}
-	p := &policy{cfg: c, store: store, links: make(map[uint64]*nativeRouter)}
+	c.TransportPeers = slices.Clone(c.TransportPeers)
+	p := &policy{cfg: c, transportPeers: c.TransportPeers, store: store, writeJournal: store.write, links: make(map[uint64]*nativeRouter)}
 	swept, err := p.recover()
 	if err != nil {
-		store.close()
-		return nil, swept, err
+		return nil, swept, errors.Join(err, store.close())
 	}
 	claims.active[c.PriorityBase] = p
-	return sync.OnceFunc(func() {
-		claims.Lock()
-		defer claims.Unlock()
+	return func() {
 		p.Lock()
-		defer p.Unlock()
+		if p.released {
+			p.Unlock()
+			return
+		}
 		p.released = true
+		for _, r := range p.links {
+			r.closed = true
+			close(r.done)
+		}
+		_, cleanupErr := p.sweep()
+		if p.guard != nil {
+			p.guard.closed = true
+			p.guard = nil
+		}
+		claims.Lock()
+		cleanupErr = errors.Join(cleanupErr, store.close())
 		delete(claims.active, c.PriorityBase)
-		store.close()
-	}), swept, nil
+		claims.Unlock()
+		p.Unlock()
+		if cleanupErr != nil && c.Report != nil {
+			c.Report(0, cleanupErr)
+		}
+	}, swept, nil
 }
 
 func (p *policy) save() error {
@@ -98,7 +122,7 @@ func (p *policy) save() error {
 	if err != nil {
 		return err
 	}
-	return p.store.write(b)
+	return p.writeJournal(b)
 }
 
 func (p *policy) recover() (Swept, error) {
@@ -114,21 +138,33 @@ func (p *policy) recover() (Swept, error) {
 	if err = json.Unmarshal(b, &p.log); err != nil {
 		return swept, err
 	}
+	return p.sweep()
+}
+
+func (p *policy) sweep() (Swept, error) {
+	var swept Swept
+	var errs []error
 	// Keep the guard in force until the routes and interface metrics are back.
-	for len(p.log.Routes) > 0 {
-		row := p.log.Routes[len(p.log.Routes)-1]
+	for _, row := range slices.Backward(slices.Clone(p.log.Routes)) {
 		removed, e := p.remove(row)
 		if e != nil {
-			return swept, e
+			errs = append(errs, e)
+			continue
 		}
 		if removed {
 			swept.Routes++
 		}
 	}
-	for len(p.log.Metrics) > 0 {
-		if err = p.restoreMetric(p.log.Metrics[len(p.log.Metrics)-1]); err != nil {
-			return swept, err
+	if err := errors.Join(errs...); err != nil {
+		return swept, err
+	}
+	for _, m := range slices.Backward(slices.Clone(p.log.Metrics)) {
+		if err := p.restoreMetric(m); err != nil {
+			errs = append(errs, err)
 		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return swept, err
 	}
 	if p.log.Anchor {
 		count, e := flushAnchor(p)
@@ -146,7 +182,7 @@ func active(c tunx.RouteConfig) (*policy, error) {
 	claims.Lock()
 	defer claims.Unlock()
 	p := claims.active[c.PriorityBase]
-	if p == nil || p.cfg.Table != c.Table || p.cfg.BlockTable != c.BlockTable {
+	if p == nil || !sameConfig(p.cfg, c) {
 		return nil, errors.New("tunx: acquire the matching route policy claim first")
 	}
 	return p, nil
@@ -156,6 +192,7 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	c.TransportPeers = slices.Clone(c.TransportPeers)
 	return func(name string) (tunx.Router, error) {
 		p, err := active(c)
 		if err != nil {
@@ -173,12 +210,12 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 		if _, exists := p.links[link]; exists {
 			return nil, fs.ErrExist
 		}
-		r := &nativeRouter{p: p, link: link, name: name, local: c.TunnelLocal, done: make(chan struct{})}
+		r := &nativeRouter{p: p, link: link, name: name, done: make(chan struct{})}
 		p.links[link] = r
 		if p.guard != nil {
 			if err = p.guard.install(p.guard.block); err != nil {
 				delete(p.links, link)
-				return nil, err
+				return nil, errors.Join(err, p.guard.install(p.guard.block))
 			}
 		}
 		return r, nil
@@ -186,13 +223,13 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 }
 
 type nativeRouter struct {
-	p             *policy
-	link          uint64
-	name          string
-	local, closed bool
-	version       uint64
-	plan          routePlan
-	done          chan struct{}
+	p       *policy
+	link    uint64
+	name    string
+	closed  bool
+	version uint64
+	plan    routePlan
+	done    chan struct{}
 }
 
 func (r *nativeRouter) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (tunx.Applied, error) {
@@ -243,18 +280,26 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 	if err != nil {
 		return err
 	}
+	hosts, err := p.peerRoutes(v4, before, c)
+	if err != nil {
+		return err
+	}
 	var locals, reserved []netip.Prefix
 	for row, observed := range before {
+		if hosts[row.Dst] {
+			continue
+		}
 		if observed.localDelivery {
 			reserved = append(reserved, row.Dst)
 		} else if row.Link != r.link && !row.Scoped {
 			locals = append(locals, row.Dst)
 		}
 	}
-	dst, overlap, err := r.plan.destinations(v4, locals, reserved, r.local)
+	dst, overlap, err := r.plan.destinations(v4, locals, reserved, p.cfg.TunnelLocal)
 	if err != nil {
 		return err
 	}
+	dst = slices.DeleteFunc(dst, func(d netip.Prefix) bool { return hosts[d] })
 	c.Local = append(c.Local, overlap...)
 	if len(dst) != 0 {
 		id, e := interfaceID(r.name)
@@ -302,18 +347,8 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			}
 			continue
 		}
-		if !owned {
-			p.log.Routes = append(p.log.Routes, row)
-			if err = p.save(); err != nil {
-				p.log.Routes = p.log.Routes[:len(p.log.Routes)-1]
-				return errors.Join(errors.Join(errs...), err)
-			}
-		}
-		if err = changeRoute(row, true, p.cfg.Table); err != nil {
+		if err = p.add(row); err != nil {
 			errs = append(errs, err)
-			if errors.Is(err, fs.ErrExist) {
-				errs = append(errs, p.forget(row))
-			}
 			continue
 		}
 		added = append(added, row)
@@ -353,6 +388,21 @@ func competingGateways(table routeTable, want map[nativeRoute]bool, gw netip.Add
 		}
 	}
 	return conflicts
+}
+
+func (p *policy) add(row nativeRoute) error {
+	if !slices.Contains(p.log.Routes, row) {
+		p.log.Routes = append(p.log.Routes, row)
+		if err := p.save(); err != nil {
+			p.log.Routes = p.log.Routes[:len(p.log.Routes)-1]
+			return err
+		}
+	}
+	err := changeRoute(row, true, p.cfg.Table)
+	if errors.Is(err, fs.ErrExist) {
+		return errors.Join(err, p.forget(row))
+	}
+	return err
 }
 
 func (p *policy) forget(row nativeRoute) error {
@@ -398,16 +448,22 @@ func (r *nativeRouter) Close() error {
 	if p.released {
 		return net.ErrClosed
 	}
+	old := r.plan
+	rollback := func(cause error) error {
+		r.plan = old
+		_, restore := r.check()
+		return errors.Join(cause, restore)
+	}
 	r.plan = routePlan{}
 	if _, err := r.check(); err != nil {
-		return err
+		return rollback(err)
 	}
 
 	delete(p.links, r.link)
 	if p.guard != nil {
 		if err := p.guard.install(p.guard.block); err != nil {
 			p.links[r.link] = r
-			return err
+			return rollback(errors.Join(err, p.guard.install(p.guard.block)))
 		}
 	}
 	r.closed = true
@@ -416,8 +472,8 @@ func (r *nativeRouter) Close() error {
 }
 
 type nativeGuard struct {
-	p             *policy
-	peers         []netip.AddrPort
+	p *policy
+
 	firewall      firewall
 	block, closed bool
 }
@@ -426,7 +482,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	peers := slices.Clone(c.TransportPeers)
+	c.TransportPeers = slices.Clone(c.TransportPeers)
 	return func(block bool) (tunx.Guard, error) {
 		p, err := active(c)
 		if err != nil {
@@ -440,7 +496,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 		if p.guard != nil {
 			return nil, fs.ErrExist
 		}
-		g := &nativeGuard{p: p, peers: peers}
+		g := &nativeGuard{p: p}
 		if err = g.install(block); err != nil {
 			return nil, errors.Join(err, g.firewall.close(p))
 		}
@@ -450,7 +506,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 }
 
 func (g *nativeGuard) install(block bool) error {
-	if err := g.firewall.replace(g.p, g.peers, block); err != nil {
+	if err := g.firewall.replace(g.p, g.p.transportPeers, block); err != nil {
 		return err
 	}
 	g.block = block
@@ -463,7 +519,10 @@ func (g *nativeGuard) SetBlock(block bool) error {
 	if g.closed || g.p.released {
 		return net.ErrClosed
 	}
-	return g.install(block)
+	if err := g.install(block); err != nil {
+		return errors.Join(err, g.install(g.block))
+	}
+	return nil
 }
 
 func (g *nativeGuard) Close() error {
@@ -486,7 +545,53 @@ func (g *nativeGuard) Close() error {
 func sortedLinks(p *policy) []uint64 { return slices.Sorted(maps.Keys(p.links)) }
 
 func (r *nativeRouter) Watch(ctx context.Context, report func(tunx.RouteCheck, error)) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		watchGuard(ctx, r.done, ticker.C, r.checkGuard)
+	}()
 	watchRoutes(ctx, r, report)
+	cancel()
+	<-done
+}
+
+func watchGuard(ctx context.Context, closed <-chan struct{}, ticks <-chan time.Time, check func()) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-closed:
+			return
+		case <-ticks:
+			check()
+		}
+	}
+}
+
+func (r *nativeRouter) checkGuard() {
+	p := r.p
+	p.Lock()
+	if r.closed || p.guard == nil {
+		p.Unlock()
+		return
+	}
+	g := p.guard
+	restored := 0
+	intact, err := g.firewall.intact(p)
+	if err == nil && !intact {
+		err = g.install(g.block)
+		if err == nil {
+			restored = 1
+		}
+	}
+	report := p.cfg.Report
+	p.Unlock()
+	if report != nil && (err != nil || restored != 0) {
+		report(restored, err)
+	}
 }
 
 func ipVersion(network string) (bool, error) {

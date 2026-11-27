@@ -85,19 +85,23 @@ Open a router by the name of a tunnel you control. `Set` installs a versioned IP
 | --- | --- | --- | --- |
 | Capture | Dedicated routing table and policy rules | Main-table routes plus scoped uplink defaults | IP Helper routes and a manual tunnel interface metric |
 | Transport socket | `SO_MARK` with the configured value and mask | `IP_BOUND_IF` or `IPV6_BOUND_IF` on the uplink | `IP_UNICAST_IF` or `IPV6_UNICAST_IF` on the uplink |
-| Exit guard | Routing rules for DNS and an unreachable table for the kill switch | PF filter anchor per claim | IPv4 and IPv6 WFP outbound connect filters in a dynamic session |
-| Crash recovery | Abstract Unix socket claim and a sweep of both reserved tables | Locked journal under `/var/run`, native route markers and the reserved PF anchor | Global named claim, machine registry journal and automatic WFP session cleanup |
+| Exit guard | Routing rules for DNS and an unreachable table for the kill switch | PF filter anchor per claim | IPv4 and IPv6 WFP outbound connect filters in a persistent provider and sublayer |
+| Crash recovery | Abstract Unix socket claim and a sweep of both reserved tables | Locked journal under `/var/run`, native route markers and the reserved PF anchor | Global named claim, machine registry journal and recovery of persistent WFP filters by provider and sublayer |
 | Managed dummy links | Available | Unavailable | Unavailable |
 
-On Linux, reuse one router factory for devices sharing rules. The claim coordinates cooperating processes in the network namespace. Recovery compares the complete rule selectors before deletion and reports ambiguous priorities.
+On Linux, routers under one claim share the policy rules. The claim coordinates cooperating processes in the network namespace. Recovery compares the complete rule selectors before deletion and reports ambiguous priorities.
 
-On macOS and Windows, reserve the policy IDs host-wide. Open one guard per claim. The driver records each route's destination, interface, gateway and native marker before installation. It builds CIDRs around throw ranges and local routes, and leaves the physical default available to bound sockets. With `TunnelLocal`, the router can override specific host networks. A conflicting foreign host route that cannot be overridden exclusively produces an error. Windows uses interface metric 1 while that family has an active plan and restores the previous automatic or manual setting on removal. Route and interface metrics apply to the whole host routing compartment.
+On macOS and Windows, reserve the policy IDs host-wide. Open one guard per claim. The driver records each route's destination, interface, gateway and native marker before installation. It builds CIDRs around throw ranges and local routes, and leaves the physical default available to bound sockets. With `TunnelLocal`, the router can override specific host networks. A conflicting foreign host route that cannot be overridden exclusively produces an error. Windows uses interface metric 1 while that family has an active plan and restores the previous automatic or manual setting on removal after checking the interface GUID. Route and interface metrics apply to the whole host routing compartment.
 
 Set `TransportPeers` to the numeric TCP or UDP endpoints that carry the tunnel. The native guards allow loopback, the claimed tunnel interfaces and these transport exceptions. macOS matches the guard process's effective user ID for the exceptions. Windows matches its executable. DNS over TCP or UDP port 53 that would leave elsewhere is blocked. Enabling the kill switch also blocks other host egress, including access to the physical LAN. Linux identifies exceptions with the socket mark and can route DNS through the tunnel before the normal prefix lookup.
 
-For macOS, enable PF and configure `anchor "tunx/*"` as the first filter rule. Reserve that subtree for the library. Keep physical uplinks subject to PF and use interface-bound states for stateful pass rules on tunnel interfaces. PF evaluates existing states before filter rules. Guard activation checks for conflicting live states and returns an error if they would bypass the requested policy. The library replaces and flushes its child anchor. On Windows, WFP replaces both families' filters in a transaction and releases them when the process or guard closes.
+Configure `anchor "tunx/*"` as the first macOS PF filter rule and reserve that subtree for the library. The guard acquires a PF enable reference and releases it on cleanup. Keep physical uplinks subject to PF and use interface-bound states on tunnel interfaces. Guard activation removes conflicting outbound states, preserving inbound states and connections to transport peers. The kill switch allows IPv6 router and neighbor discovery (ICMPv6 types 133–136), DHCPv4 and DHCPv6. On Windows, a filter change at the outbound ALE connect layers reauthorizes established flows on their next packet. Both families switch in one WFP transaction. The filters survive process exit until `Claim` or `Recover` removes them.
 
-Set the dialer's control hook before connecting the tunnel transport. Supply the index of the physical uplink on macOS and Windows. Linux uses the configured mark.
+On macOS and Windows, run `Router.Watch` for the lifetime of the active routing policy. It also checks the guard and calls `RouteConfig.Report` after a repair or on error. Releasing a native claim withdraws the routes, restores interface settings and closes the guard. If route cleanup fails, the journal and guard survive for recovery.
+
+Every transport socket needs `BindSocket`, including TCP connections, connected UDP, unconnected packet sockets and sockets opened after reconnecting. Install the control hook on both `net.Dialer` and `net.ListenConfig` before creating sockets. For sockets created directly, use their raw connection before connecting or sending. Supply the physical interface index on macOS and Windows. Linux uses the configured mark.
+
+A via prefix covering a transport peer automatically gets an IPv4 /32 or IPv6 /128 exception. macOS and Windows pin the endpoint to the original interface and next hop. Linux installs a host throw route that resumes lookup through the original gateway and follows gateway changes. Call `router.SetTransportPeers(peers)` when endpoints change. The update installs the new paths before switching guard permissions and withdrawing old paths. A failed update reapplies the previous set and returns any rollback error with the original error. Keep using the original configuration to open further devices under the claim.
 
 ```go
 cfg := tunx.RouteConfig{
@@ -105,11 +109,11 @@ cfg := tunx.RouteConfig{
     Mark: tunx.Mark{Value: 1, Mask: 1},
     TransportPeers: []netip.AddrPort{peer},
 }
-dialer := net.Dialer{
-    Control: func(network, _ string, raw syscall.RawConn) error {
-        return routedrv.BindSocket(cfg, network, uplink.Index, raw)
-    },
+control := func(network, _ string, raw syscall.RawConn) error {
+    return routedrv.BindSocket(cfg, network, uplink.Index, raw)
 }
+dialer := net.Dialer{Control: control}
+listener := net.ListenConfig{Control: control}
 ```
 
 The complete claim, guard, router and dialer lifetime is shown in the [router example](routedrv/example_test.go).

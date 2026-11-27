@@ -4,6 +4,8 @@ package routedrv
 
 import (
 	"errors"
+	"reflect"
+	"slices"
 	"syscall"
 
 	"github.com/djylb/tunx"
@@ -16,6 +18,8 @@ func Router(c tunx.RouteConfig) (tunx.RouterFunc, error) { return router(c) }
 func Supported() (ok bool, why string) { return supported() }
 
 // Guard builds a factory for the DNS guard and optional kill switch.
+// On macOS, transport exceptions apply to every process with the guard's
+// effective UID. A root guard permits all root processes to reach its peers.
 func Guard(c tunx.RouteConfig) (tunx.GuardFunc, error) { return guard(c) }
 
 // Swept counts the rules and routes removed during recovery.
@@ -54,4 +58,10 @@ func socketOption(conn syscall.RawConn, set func(uintptr) error) error {
 		return err
 	}
 	return sockErr
+}
+
+func sameConfig(a, b tunx.RouteConfig) bool {
+	return a.Table == b.Table && a.BlockTable == b.BlockTable && a.PriorityBase == b.PriorityBase &&
+		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) &&
+		reflect.ValueOf(a.Report) == reflect.ValueOf(b.Report) //nolint:govet // reflectvaluecompare: compare callback identity, including closure data.
 }
