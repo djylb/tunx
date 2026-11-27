@@ -8,7 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,12 +48,9 @@ func anchor(c tunx.RouteConfig) string {
 }
 
 func anchorRules(c tunx.RouteConfig) (string, error) {
-	names, err := pf("-v", "-s", "Anchors")
-	if err != nil {
+	exists, err := hasPFAnchor(anchor(c))
+	if err != nil || !exists {
 		return "", err
-	}
-	if !slices.Contains(strings.Fields(names), anchor(c)) {
-		return "", nil
 	}
 	return pf("-a", anchor(c), "-s", "rules")
 }

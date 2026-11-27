@@ -338,11 +338,7 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 	var err error
 	var app *byteBlob
 	if len(peers) > 0 {
-		path, e := os.Executable()
-		if e != nil {
-			return nil, e
-		}
-		path16, e := windows.UTF16PtrFromString(path)
+		path16, e := executablePath()
 		if e != nil {
 			return nil, e
 		}
@@ -424,6 +420,31 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 		}
 	}
 	return ids, nil
+}
+
+// The kernel derives a flow's application ID from the long image path. A
+// process started through an 8.3 alias (such as a short TEMP directory)
+// reports that alias, which would yield an ID no flow ever matches.
+func executablePath() (*uint16, error) {
+	path, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	short, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	buf := make([]uint16, windows.MAX_PATH)
+	for {
+		n, err := windows.GetLongPathName(short, &buf[0], uint32(len(buf)))
+		if err != nil {
+			return nil, winError("GetLongPathNameW", err)
+		}
+		if n < uint32(len(buf)) {
+			return &buf[0], nil
+		}
+		buf = make([]uint16, n)
+	}
 }
 
 func flushAnchor(p *policy) (int, error) {

@@ -313,8 +313,14 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			return net.ErrClosed
 		}
 	}
-	if err = p.setMetric(r.link, v4, len(dst) != 0); err != nil {
+	wrote, err := p.setMetric(r.link, v4, len(dst) != 0)
+	if err != nil {
 		return err
+	}
+	if wrote {
+		if before, err = readTable(v4, p.cfg.Table); err != nil {
+			return err
+		}
 	}
 	gw := r.plan.gw6
 	if v4 {

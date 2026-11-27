@@ -192,46 +192,48 @@ func writeMetric(row *windows.MibIpInterfaceRow, auto uint8, metric uint32) erro
 	return winip.SetInterface(row)
 }
 
-func (p *policy) setMetric(link uint64, v4, active bool) error {
+// setMetric reports whether it may have written the interface. Windows can
+// rebuild an interface's routes on such a write, so callers re-read them.
+func (p *policy) setMetric(link uint64, v4, active bool) (bool, error) {
 	i := slices.IndexFunc(p.log.Metrics, func(m metricBackup) bool { return m.Link == link && m.V4 == v4 })
 	if !active {
 		if i >= 0 {
-			return p.restoreMetric(p.log.Metrics[i])
+			return true, p.restoreMetric(p.log.Metrics[i])
 		}
-		return nil
+		return false, nil
 	}
 	row, err := metricRow(link, v4)
 	if err != nil {
-		return err
+		return false, err
 	}
 	id, err := metricGUID(link)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if i >= 0 && p.log.Metrics[i].GUID != id {
 		if err = p.forgetMetric(p.log.Metrics[i]); err != nil {
-			return err
+			return false, err
 		}
 		i = -1
 	}
 	if row.UseAutomaticMetric == 0 && row.Metric == 1 {
-		return nil
+		return false, nil
 	}
 	if i < 0 {
 		p.log.Metrics = append(p.log.Metrics, metricBackup{GUID: id, Link: link, V4: v4, Metric: row.Metric, Automatic: row.UseAutomaticMetric})
 		if err = p.save(); err != nil {
 			p.log.Metrics = p.log.Metrics[:len(p.log.Metrics)-1]
-			return err
+			return false, err
 		}
 	}
 	if err = writeMetric(&row, 0, 1); err != nil {
-		return err
+		return true, err
 	}
 	row, err = metricRow(link, v4)
 	if err == nil && (row.UseAutomaticMetric != 0 || row.Metric != 1) {
-		return errors.New("tunx: interface metric missing after application")
+		return true, errors.New("tunx: interface metric missing after application")
 	}
-	return err
+	return true, err
 }
 func (p *policy) restoreMetric(m metricBackup) error {
 	id, err := metricGUID(m.Link)

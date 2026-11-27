@@ -155,12 +155,13 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	// Close must reinstall it and retain the previous plan and version.
 	nr := r.(*nativeRouter)
 	nr.p.writeJournal = func([]byte) error { nr.p.writeJournal = nr.p.store.write; return io.ErrUnexpectedEOF }
-	if err = r.Close(); !errors.Is(err, io.ErrUnexpectedEOF) {
-		t.Fatal(err)
+	closeErr := r.Close()
+	if !errors.Is(closeErr, io.ErrUnexpectedEOF) {
+		t.Fatal(closeErr)
 	}
 	table, err := readTable(true, cfg.Table)
 	if err != nil || !table[row].marked {
-		t.Fatal("close rollback", table[row], err)
+		t.Fatal("close rollback", table[row], err, closeErr)
 	}
 	contendCtx, cancelContend := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancelContend()
