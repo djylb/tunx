@@ -325,6 +325,29 @@ func TestPFAnchorReadback(t *testing.T) {
 		out, err = exec.Command("/sbin/pfctl", args...).CombinedOutput()
 		t.Logf("pfctl %v: %v\n%s", args, err, out)
 	}
+	// Repeat with the guard's exact rule text and process setup.
+	lock, err := os.CreateTemp(t.TempDir(), "lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = lock.Close() }()
+	enable := exec.Command("/sbin/pfctl", "-E")
+	enable.Stdout, enable.Stderr = lock, lock
+	t.Logf("enable: %v", enable.Run())
+	token, err := tokenReceipt(lock)
+	t.Logf("token %d %v", token, err)
+	t.Cleanup(func() { _, _ = pf("-X", strconv.FormatUint(token, 10)) })
+	p := &policy{cfg: cfg}
+	for _, block := range []bool{false, true} {
+		rules, e := pfRules(p, []netip.AddrPort{netip.MustParseAddrPort("198.18.0.1:9")}, block)
+		t.Logf("rules %v:\n%s", e, rules)
+		ld := exec.Command("/sbin/pfctl", "-R", "-a", name, "-f", "-")
+		ld.Stdin, ld.ExtraFiles = strings.NewReader(rules), []*os.File{lock}
+		out, e = ld.CombinedOutput()
+		t.Logf("guard load: %v %s", e, out)
+		back, e := anchorRules(cfg)
+		t.Logf("guard readback %v:\n%s", e, back)
+	}
 	exists, err := hasPFAnchor(name)
 	t.Logf("DIOCGETRULESETS %s: %v %v", name, exists, err)
 	rules, err := anchorRules(cfg)

@@ -155,6 +155,7 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	// Close must reinstall it and retain the previous plan and version.
 	nr := r.(*nativeRouter)
 	nr.p.writeJournal = func([]byte) error { nr.p.writeJournal = nr.p.store.write; return io.ErrUnexpectedEOF }
+	beforeClose, _ := readTable(true, cfg.Table)
 	closeErr := r.Close()
 	if !errors.Is(closeErr, io.ErrUnexpectedEOF) {
 		t.Fatal(closeErr)
@@ -162,8 +163,13 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	table, err := readTable(true, cfg.Table)
 	if err != nil || !table[row].marked {
 		for k, v := range table {
-			if k.Dst == row.Dst {
-				t.Logf("table row %+v %+v", k, v)
+			if k.Dst.Overlaps(row.Dst) {
+				t.Logf("after close row %+v %+v", k, v)
+			}
+		}
+		for k, v := range beforeClose {
+			if k.Dst.Overlaps(row.Dst) {
+				t.Logf("before close row %+v %+v", k, v)
 			}
 		}
 		t.Logf("journal routes %+v plan %+v", nr.p.log.Routes, nr.plan)
