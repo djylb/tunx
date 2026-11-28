@@ -183,7 +183,7 @@ func (p Provider) Serve(ctx context.Context, signal Signal, source AddressSource
 	// The failure path below ends the binding with finish, which cancels its
 	// context and closes done; success hands ownership to the caller, who
 	// calls Close.
-	//noinspection GoResourceLeak
+	//goland:noinspection GoResourceLeak
 	b, err := start(ctx, signal, p.Config)
 	if err != nil {
 		return nil, err
