@@ -65,7 +65,7 @@ const (
 // the big-endian version. An offer is a one byte, the version and the
 // snapshot. It fails with ErrInvalid for an out-of-range version or an
 // invalid snapshot.
-func (m Message) AppendBinary(b []byte) ([]byte, error) {
+func (m Message) AppendBinary(b []byte) ([]byte, error) { //noinspection GoMixedReceiverTypes
 	if !m.Version.valid() || m.Offer != nil && !m.Offer.valid() {
 		return b, ErrInvalid
 	}
@@ -97,7 +97,7 @@ func (m Message) AppendBinary(b []byte) ([]byte, error) {
 }
 
 // MarshalBinary returns the encoding described at AppendBinary.
-func (m Message) MarshalBinary() ([]byte, error) { return m.AppendBinary(nil) }
+func (m Message) MarshalBinary() ([]byte, error) { return m.AppendBinary(nil) } //noinspection GoMixedReceiverTypes
 
 func addrKind(ip netip.Addr) byte {
 	switch {
@@ -200,7 +200,7 @@ func (r *reader) deadline() time.Time {
 // UnmarshalBinary decodes one complete message encoded by AppendBinary. It
 // fails with ErrInvalid for a malformed message, an out-of-range version or
 // an invalid snapshot, and leaves m unchanged.
-func (m *Message) UnmarshalBinary(data []byte) error {
+func (m *Message) UnmarshalBinary(data []byte) error { //noinspection GoMixedReceiverTypes
 	if len(data) < receiptSize {
 		return ErrInvalid
 	}
