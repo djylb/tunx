@@ -44,6 +44,15 @@ type Lease struct {
 	serverMAC MAC
 }
 
+// Expiry returns when the lease ends, or the zero time for an infinite
+// lease. It is safe on a nil lease.
+func (l *Lease) Expiry() time.Time {
+	if l == nil || l.Time == 0 {
+		return time.Time{}
+	}
+	return l.Acquired.Add(l.Time)
+}
+
 // dhcpMsg is a parsed DHCP reply.
 type dhcpMsg struct {
 	complete bool
