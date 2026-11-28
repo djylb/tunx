@@ -64,21 +64,21 @@ type Config struct {
 	Static []netip.Prefix
 	// Initial holds previously probed leases adopted without another probe.
 	Initial Leases
-	// Check optionally vets a candidate address before it is probed.
+	// OnCheck optionally vets a candidate address before it is probed.
 	// Returning ErrConflict declines a DHCP lease; any error drops the candidate.
-	Check func(netip.Prefix) error
-	// Reserve optionally replaces this port's address reservations atomically.
-	// Returning false keeps the previous reservations.
-	Reserve func([]netip.Prefix) bool
-	// Finish optionally ends a DHCP lease the monitor no longer uses: it
-	// declines it when conflict is true and releases it otherwise. The
+	OnCheck func(netip.Prefix) error
+	// OnReserve optionally replaces this port's address reservations
+	// atomically. Returning false keeps the previous reservations.
+	OnReserve func([]netip.Prefix) bool
+	// OnFinish optionally ends a DHCP lease the monitor no longer uses,
+	// declining a conflicting address and releasing any other. The
 	// signature matches pkt.DHCPClient.FinishLease.
-	Finish func(lease *pkt.Lease, conflict bool)
+	OnFinish func(*pkt.Lease, pkt.LeaseEnd)
 	// OnChange optionally receives each new set of probed, live leases. An
 	// error closes the monitor and is returned from the triggering call.
 	OnChange func(Leases) error
 	// Probes configures duplicate address detection.
-	Probes ProbeOptions
+	Probes ProbeConfig
 	// MAC is the port's unicast hardware address. Required.
 	MAC pkt.MAC
 }
@@ -88,6 +88,11 @@ type Config struct {
 // lease changes to DHCP, SLAAC selections to SetSLAAC and parsed neighbor
 // frames to Neighbor, and call Advance at Deadline. Recheck Deadline after
 // every call.
+//
+// When a reservation cannot be replaced, even after dropping the candidate
+// that needed it, the monitor closes and the call returns ErrConflict. An
+// error from OnChange or from sending probes also closes it. A conflict on a
+// static address returns ErrConflict and leaves the monitor open.
 type Monitor struct {
 	cfg             Config
 	static          []netip.Prefix
@@ -115,7 +120,7 @@ func New(now time.Time, c Config) (*Monitor, error) {
 		*family = true
 	}
 	initial := c.Initial.clone()
-	if initial.DHCP != nil && !m.validLease(initial.DHCP) || !m.validSLAAC(initial.SLAAC) {
+	if initial.DHCP != nil && !m.validLease(initial.DHCP) || !m.validSLAAC(now, initial.SLAAC) {
 		return nil, ErrInvalid
 	}
 	m.active = initial.At(now)
@@ -140,28 +145,35 @@ func (m *Monitor) validLease(l *pkt.Lease) bool {
 	return !slices.ContainsFunc(l.DNS, func(ip netip.Addr) bool { return !ip.Is4() || !host(ip) })
 }
 
-func (m *Monitor) validSLAAC(s SLAAC) bool {
-	return s.valid() && (!s.Address.IsValid() || !m.staticFamily(true))
+// validSLAAC rejects a live selection in a family with a static address. An
+// expired selection is dropped instead.
+func (m *Monitor) validSLAAC(now time.Time, s SLAAC) bool {
+	return s.valid() && (!s.Live(now) || !m.staticFamily(true))
 }
 
 func (m *Monitor) reserve() bool {
-	if m.cfg.Reserve == nil {
+	if m.cfg.OnReserve == nil {
 		return true
 	}
-	return m.cfg.Reserve(m.pending.addresses(m.active.addresses(slices.Clone(m.static))))
+	return m.cfg.OnReserve(m.pending.addresses(m.active.addresses(slices.Clone(m.static))))
 }
 
-func (m *Monitor) finish(l *pkt.Lease, conflict bool) {
-	if l != nil && m.cfg.Finish != nil {
-		m.cfg.Finish(l, conflict)
+func (m *Monitor) finish(l *pkt.Lease, end pkt.LeaseEnd) {
+	if l != nil && m.cfg.OnFinish != nil {
+		m.cfg.OnFinish(l, end)
 	}
+}
+
+// conflict closes the monitor after a reservation failure.
+func (m *Monitor) conflict() error {
+	m.Close()
+	return ErrConflict
 }
 
 func (m *Monitor) publish(next Leases) error {
 	m.active = next
 	if !m.reserve() {
-		m.Close()
-		return ErrConflict
+		return m.conflict()
 	}
 	if m.cfg.OnChange == nil {
 		return nil
@@ -174,8 +186,8 @@ func (m *Monitor) publish(next Leases) error {
 }
 
 func (m *Monitor) check(p netip.Prefix) error {
-	if m.cfg.Check != nil {
-		return m.cfg.Check(p)
+	if m.cfg.OnCheck != nil {
+		return m.cfg.OnCheck(p)
 	}
 	return nil
 }
@@ -206,7 +218,11 @@ func (m *Monitor) DHCP(now time.Time, l *pkt.Lease) error {
 		if end := l.Expiry(); !end.IsZero() && !now.Before(end) {
 			l = nil
 		} else if err := m.check(l.Addr); err != nil {
-			m.finish(l, errors.Is(err, ErrConflict))
+			end := pkt.LeaseRelease
+			if errors.Is(err, ErrConflict) {
+				end = pkt.LeaseDecline
+			}
+			m.finish(l, end)
 			l = nil
 		}
 	}
@@ -233,10 +249,10 @@ func (m *Monitor) DHCP(now time.Time, l *pkt.Lease) error {
 	}
 	m.pending.DHCP = l
 	if !m.reserve() {
-		m.finish(l, true)
+		m.finish(l, pkt.LeaseDecline)
 		m.pending.DHCP = nil
 		if !m.reserve() {
-			return ErrConflict
+			return m.conflict()
 		}
 	}
 	m.probe = nil
@@ -244,12 +260,13 @@ func (m *Monitor) DHCP(now time.Time, l *pkt.Lease) error {
 }
 
 // SetSLAAC applies an authenticated SLAAC selection, probing a changed
-// address. The zero selection withdraws IPv6.
+// address. The zero selection withdraws IPv6. A live selection is invalid
+// when IPv6 has a static address; an expired one withdraws IPv6.
 func (m *Monitor) SetSLAAC(now time.Time, s SLAAC) error {
 	if m.closed {
 		return net.ErrClosed
 	}
-	if !m.validSLAAC(s) {
+	if !m.validSLAAC(now, s) {
 		return ErrInvalid
 	}
 	s = s.At(now)
@@ -280,8 +297,7 @@ func (m *Monitor) SetSLAAC(now time.Time, s SLAAC) error {
 	if !m.reserve() {
 		m.pending.SLAAC = SLAAC{}
 		if !m.reserve() {
-			m.Close()
-			return ErrConflict
+			return m.conflict()
 		}
 	}
 	m.probe = nil
@@ -365,24 +381,24 @@ func (m *Monitor) Neighbor(now time.Time, n pkt.Neighbor) (bool, error) {
 		return false, net.ErrClosed
 	}
 	if l := m.pending.DHCP; l != nil && n.Conflicts(l.Addr.Addr()) {
-		m.finish(l, true)
+		m.finish(l, pkt.LeaseDecline)
 		m.pending.DHCP, m.probe = nil, nil
 		if !m.reserve() {
-			return true, ErrConflict
+			return true, m.conflict()
 		}
 		return true, m.probeStep(now)
 	}
 	if a := m.pending.SLAAC.Address; a.IsValid() && n.Conflicts(a.Addr()) {
 		m.pending.SLAAC, m.probe = SLAAC{}, nil
 		if !m.reserve() {
-			return true, ErrConflict
+			return true, m.conflict()
 		}
 		return true, m.probeStep(now)
 	}
 	next := m.active
 	switch {
 	case next.DHCP != nil && n.Sender == next.DHCP.Addr.Addr():
-		m.finish(next.DHCP, true)
+		m.finish(next.DHCP, pkt.LeaseDecline)
 		next.DHCP = nil
 	case next.SLAAC.Address.IsValid() && n.Sender == next.SLAAC.Address.Addr():
 		next.SLAAC = SLAAC{}
@@ -402,10 +418,10 @@ func (m *Monitor) Close() {
 		return
 	}
 	m.closed = true
-	m.finish(m.pending.DHCP, false)
-	m.finish(m.active.DHCP, false)
-	if m.cfg.Reserve != nil {
-		m.cfg.Reserve(nil)
+	m.finish(m.pending.DHCP, pkt.LeaseRelease)
+	m.finish(m.active.DHCP, pkt.LeaseRelease)
+	if m.cfg.OnReserve != nil {
+		m.cfg.OnReserve(nil)
 	}
 	m.active, m.pending, m.probe = Leases{}, Leases{}, nil
 }

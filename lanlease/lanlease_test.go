@@ -37,7 +37,7 @@ func TestDualStackProbe(t *testing.T) {
 	w := new(port)
 	now := at(100)
 	mac := pkt.MAC{2, 0, 0, 0, 0, 1}
-	p, err := (ProbeOptions{Count: 2}).Start(now, w, mac, []netip.Prefix{v4, v6})
+	p, err := (ProbeConfig{Count: 2}).Start(now, w, mac, []netip.Prefix{v4, v6})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,15 +65,15 @@ func TestDualStackProbe(t *testing.T) {
 		t.Fatal(e)
 	}
 	w.short = true
-	if _, e := (ProbeOptions{}).Start(now, w, mac, []netip.Prefix{v4}); !errors.Is(e, io.ErrShortWrite) {
+	if _, e := (ProbeConfig{}).Start(now, w, mac, []netip.Prefix{v4}); !errors.Is(e, io.ErrShortWrite) {
 		t.Fatal(e)
 	}
-	for _, bad := range []ProbeOptions{{Count: -1}, {Interval: -1}} {
+	for _, bad := range []ProbeConfig{{Count: -1}, {Interval: -1}} {
 		if _, e := bad.Start(now, w, mac, nil); !errors.Is(e, ErrInvalid) {
 			t.Fatal(e)
 		}
 	}
-	if _, e := (ProbeOptions{}).Start(now, w, pkt.MAC{1}, nil); !errors.Is(e, ErrInvalid) {
+	if _, e := (ProbeConfig{}).Start(now, w, pkt.MAC{1}, nil); !errors.Is(e, ErrInvalid) {
 		t.Fatal(e)
 	}
 }
@@ -156,24 +156,25 @@ type monitorFixture struct {
 	now      time.Time
 	owned    []netip.Prefix
 	changes  []Leases
-	finishes []bool
+	finishes []pkt.LeaseEnd
 	reserve  bool
+	refuse   bool
 	m        *Monitor
 }
 
 func newMonitor(t *testing.T, static ...netip.Prefix) *monitorFixture {
 	t.Helper()
 	f := &monitorFixture{reserve: true, now: at(100)}
-	c := Config{Port: new(port), MAC: pkt.MAC{2, 1}, Probes: ProbeOptions{Count: 1}, Static: static,
-		Reserve: func(a []netip.Prefix) bool {
-			if !f.reserve && slices.Contains(a, v4) {
+	c := Config{Port: new(port), MAC: pkt.MAC{2, 1}, Probes: ProbeConfig{Count: 1}, Static: static,
+		OnReserve: func(a []netip.Prefix) bool {
+			if f.refuse && len(a) != 0 || !f.reserve && slices.Contains(a, v4) {
 				return false
 			}
 			f.owned = a
 			return true
 		},
 		OnChange: func(l Leases) error { f.changes = append(f.changes, l); return nil },
-		Finish:   func(_ *pkt.Lease, conflict bool) { f.finishes = append(f.finishes, conflict) },
+		OnFinish: func(_ *pkt.Lease, end pkt.LeaseEnd) { f.finishes = append(f.finishes, end) },
 	}
 	m, err := New(f.now, c)
 	if err != nil {
@@ -215,7 +216,7 @@ func (f *monitorFixture) checkDuplicate(t *testing.T, l *pkt.Lease, ra SLAAC) {
 	}
 	consumed, e := m.Neighbor(f.now, n)
 	must(t, e)
-	if !consumed || !slices.Equal(f.finishes, []bool{true}) || !slices.Equal(f.owned, []netip.Prefix{v6}) {
+	if !consumed || !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseDecline}) || !slices.Equal(f.owned, []netip.Prefix{v6}) {
 		t.Fatal(consumed, f.finishes, f.owned)
 	}
 	f.next(t)
@@ -224,7 +225,7 @@ func (f *monitorFixture) checkDuplicate(t *testing.T, l *pkt.Lease, ra SLAAC) {
 	}
 	f.reserve = false
 	must(t, m.DHCP(f.now, l))
-	if !slices.Equal(f.finishes, []bool{true, true}) {
+	if !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseDecline, pkt.LeaseDecline}) {
 		t.Fatal(f.finishes)
 	}
 	f.reserve = true
@@ -260,7 +261,7 @@ func TestMonitorRenewConflictExpire(t *testing.T) {
 	must(t, m.DHCP(f.now, l))
 	m.Close()
 	m.Close()
-	if len(f.owned) != 0 || !slices.Equal(f.finishes, []bool{true, true, false}) {
+	if len(f.owned) != 0 || !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseDecline, pkt.LeaseDecline, pkt.LeaseRelease}) {
 		t.Fatal(f.owned, f.finishes)
 	}
 	if e := m.Advance(f.now); !errors.Is(e, net.ErrClosed) {
@@ -304,7 +305,7 @@ func TestMonitorChangeFailureReleasesOwnership(t *testing.T) {
 	if err := f.m.Advance(f.now.Add(time.Second)); !errors.Is(err, errFault) {
 		t.Fatal(err)
 	}
-	if len(f.owned) != 0 || !slices.Equal(f.finishes, []bool{false}) {
+	if len(f.owned) != 0 || !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseRelease}) {
 		t.Fatal(f.owned, f.finishes)
 	}
 	if err := f.m.DHCP(f.now, nil); !errors.Is(err, net.ErrClosed) {
@@ -318,7 +319,7 @@ func TestMonitorValidation(t *testing.T) {
 	base := Config{Port: new(port), MAC: pkt.MAC{2, 1}}
 	for _, c := range []Config{
 		{MAC: base.MAC}, {Port: base.Port}, {Port: base.Port, MAC: pkt.MAC{1}},
-		{Port: base.Port, MAC: base.MAC, Probes: ProbeOptions{Count: -1}},
+		{Port: base.Port, MAC: base.MAC, Probes: ProbeConfig{Count: -1}},
 		{Port: base.Port, MAC: base.MAC, Static: []netip.Prefix{v4, v4}},
 		{Port: base.Port, MAC: base.MAC, Static: []netip.Prefix{netip.MustParsePrefix("192.0.2.255/24")}},
 		{Port: base.Port, MAC: base.MAC, Static: []netip.Prefix{v6}, Initial: Leases{SLAAC: SLAAC{Address: v6, Router: router}}},
@@ -346,7 +347,41 @@ func TestMonitorValidation(t *testing.T) {
 	if err := f.m.SetSLAAC(f.now, SLAAC{Address: v6, Router: router}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
+	// An expired selection is only withdrawn, even beside a static address.
+	if err := f.m.SetSLAAC(f.now, SLAAC{Address: v6, Router: router, PreferredUntil: at(99), ValidUntil: at(99)}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.m.Neighbor(f.now, pkt.Neighbor{Sender: v6.Addr()}); !errors.Is(err, ErrConflict) {
 		t.Fatal(err)
+	}
+}
+
+// A reservation that fails even without the candidate closes the monitor.
+func TestReservationFailureCloses(t *testing.T) {
+	server := netip.MustParseAddr("192.0.2.1")
+	ra := SLAAC{Address: v6, Router: netip.MustParseAddr("fe80::1")}
+	// The static address of the other family keeps every reservation nonempty.
+	for name, c := range map[string]struct {
+		static netip.Prefix
+		step   func(f *monitorFixture) error
+	}{
+		"dhcp":  {v6, func(f *monitorFixture) error { return f.m.DHCP(f.now, &pkt.Lease{Addr: v4, Server: server}) }},
+		"slaac": {v4, func(f *monitorFixture) error { return f.m.SetSLAAC(f.now, ra) }},
+		"neighbor": {v6, func(f *monitorFixture) error {
+			f.refuse = false
+			must(t, f.m.DHCP(f.now, &pkt.Lease{Addr: v4, Server: server}))
+			f.refuse = true
+			_, err := f.m.Neighbor(f.now, pkt.Neighbor{Sender: v4.Addr()})
+			return err
+		}},
+	} {
+		f := newMonitor(t, c.static)
+		f.refuse = true
+		if err := c.step(f); !errors.Is(err, ErrConflict) {
+			t.Fatal(name, err)
+		}
+		if err := f.m.Advance(f.now); !errors.Is(err, net.ErrClosed) || len(f.owned) != 0 {
+			t.Fatal(name, err, f.owned)
+		}
 	}
 }

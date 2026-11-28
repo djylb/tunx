@@ -18,7 +18,7 @@ func Example() {
 	mac := pkt.MAC{2, 0, 0, 0, 0, 1}
 	port := new(frames)
 	m, err := lanlease.New(now, lanlease.Config{
-		Port: port, MAC: mac, Probes: lanlease.ProbeOptions{Count: 1},
+		Port: port, MAC: mac, Probes: lanlease.ProbeConfig{Count: 1},
 		OnChange: func(l lanlease.Leases) error {
 			fmt.Println("leases:", l.DHCP.Addr, l.SLAAC.Address)
 			return nil

@@ -143,14 +143,37 @@ func (d *DHCPClient) Deliver(b []byte, f Frame) bool {
 	return true
 }
 
-// FinishLease releases the lease at link teardown or declines an address that
-// conflicted on the server's LAN. This is best effort during link teardown.
-func (d *DHCPClient) FinishLease(l *Lease, conflict bool) {
-	if conflict {
-		d.send(d.frame(DHCPDecline, newXID(), netip.Addr{}, l.Addr.Addr(), l.Server, nil))
-		return
+// LeaseEnd says how a client gives up a DHCPv4 lease.
+type LeaseEnd uint8
+
+// Ways to end a lease.
+const (
+	// LeaseRelease returns an address the client no longer uses.
+	LeaseRelease LeaseEnd = iota + 1
+	// LeaseDecline reports an address that conflicted on the server's LAN.
+	LeaseDecline
+)
+
+// String returns "release", "decline" or "invalid".
+func (e LeaseEnd) String() string {
+	switch e {
+	case LeaseRelease:
+		return "release"
+	case LeaseDecline:
+		return "decline"
 	}
-	d.send(d.frame(DHCPRelease, newXID(), l.Addr.Addr(), netip.Addr{}, l.Server, l))
+	return "invalid"
+}
+
+// FinishLease sends a DHCPRELEASE or DHCPDECLINE for l. It is best effort
+// during link teardown and ignores an invalid end.
+func (d *DHCPClient) FinishLease(l *Lease, end LeaseEnd) {
+	switch end {
+	case LeaseDecline:
+		d.send(d.frame(DHCPDecline, newXID(), netip.Addr{}, l.Addr.Addr(), l.Server, nil))
+	case LeaseRelease:
+		d.send(d.frame(DHCPRelease, newXID(), l.Addr.Addr(), netip.Addr{}, l.Server, l))
+	}
 }
 
 // LinkUp tells the client its frame link is available: an unbound client

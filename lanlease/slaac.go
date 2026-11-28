@@ -6,8 +6,12 @@
 // The package outputs leases; turning them into an address plan is up to the
 // caller. All deadlines are time.Time values. A zero ValidUntil or
 // PreferredUntil means an infinite lifetime, and a zero GatewayUntil means the
-// router is not a default router. Nothing in the package reads a clock: every
-// method that depends on time takes the current time from the caller.
+// router is not a default router.
+//
+// The package is a sans-IO state machine: it owns no timer or goroutine and
+// reads no clock, so it takes no timeshim.Clock. Every function and method
+// that depends on time takes the current time from the caller, which also
+// sleeps until Monitor.Deadline or Probe.Deadline.
 package lanlease
 
 import (

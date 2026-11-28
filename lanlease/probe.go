@@ -9,16 +9,16 @@ import (
 	"github.com/djylb/tunx/pkt"
 )
 
-// ProbeOptions controls duplicate address detection. Zero values send three
+// ProbeConfig configures duplicate address detection. Zero values send three
 // solicitations at one-second intervals.
-type ProbeOptions struct {
+type ProbeConfig struct {
 	// Count is the number of probe rounds; zero means three.
 	Count int
 	// Interval separates rounds and is the final quiet period; zero means one second.
 	Interval time.Duration
 }
 
-func (o ProbeOptions) valid() bool { return o.Count >= 0 && o.Interval >= 0 }
+func (c ProbeConfig) valid() bool { return c.Count >= 0 && c.Interval >= 0 }
 
 // Probe drives ARP and IPv6 DAD in the caller's packet loop. The caller must
 // serialize calls and discard the probe if the candidate addresses change.
@@ -27,15 +27,15 @@ type Probe struct {
 	addresses []netip.Prefix
 	due       time.Time
 	err       error
-	opts      ProbeOptions
+	cfg       ProbeConfig
 	sent      int
 	mac       pkt.MAC
 }
 
 // Start sends the first round of probes for addresses on port, which writes
 // whole Ethernet frames. Listen for conflicts through the final quiet interval.
-func (o ProbeOptions) Start(now time.Time, port io.Writer, mac pkt.MAC, addresses []netip.Prefix) (*Probe, error) {
-	if port == nil || !o.valid() || !unicastMAC(mac) {
+func (c ProbeConfig) Start(now time.Time, port io.Writer, mac pkt.MAC, addresses []netip.Prefix) (*Probe, error) {
+	if port == nil || !c.valid() || !unicastMAC(mac) {
 		return nil, ErrInvalid
 	}
 	for _, a := range addresses {
@@ -43,13 +43,13 @@ func (o ProbeOptions) Start(now time.Time, port io.Writer, mac pkt.MAC, addresse
 			return nil, ErrInvalid
 		}
 	}
-	if o.Count == 0 {
-		o.Count = 3
+	if c.Count == 0 {
+		c.Count = 3
 	}
-	if o.Interval == 0 {
-		o.Interval = time.Second
+	if c.Interval == 0 {
+		c.Interval = time.Second
 	}
-	p := &Probe{port: port, addresses: slices.Clone(addresses), due: now, opts: o, mac: mac}
+	p := &Probe{port: port, addresses: slices.Clone(addresses), due: now, cfg: c, mac: mac}
 	if _, err := p.Advance(now); err != nil {
 		return nil, err
 	}
@@ -85,7 +85,7 @@ func (p *Probe) Advance(now time.Time) (bool, error) {
 	if now.Before(p.due) {
 		return false, nil
 	}
-	if p.sent == p.opts.Count || len(p.addresses) == 0 {
+	if p.sent == p.cfg.Count || len(p.addresses) == 0 {
 		return true, nil
 	}
 	for _, a := range p.addresses {
@@ -104,6 +104,6 @@ func (p *Probe) Advance(now time.Time) (bool, error) {
 		}
 	}
 	p.sent++
-	p.due = now.Add(p.opts.Interval)
+	p.due = now.Add(p.cfg.Interval)
 	return false, nil
 }
