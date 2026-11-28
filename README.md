@@ -11,6 +11,7 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `ifplan` | Reconciliation and readback for addresses and routes on one interface | All |
 | `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4, ARP and IPv6 neighbor discovery | All |
 | `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 lease tracking on an Ethernet port | All |
+| `linkbinding` | Versioned address offers, readback and acknowledgement between the two ends of a virtual interface | All |
 
 ## Open a packet device
 
@@ -79,6 +80,43 @@ Use `l2drv.New` with a `Config` that selects a bridge or macvlan parent. A bridg
 ## LAN addresses
 
 `lanlease.Monitor` keeps the addresses of one station on an exclusively owned Ethernet port. Create it with `lanlease.New` and drive it from the port's event loop: pass `pkt.DHCPClient` lease changes to `DHCP`, update `Monitor.SLAAC()` with each verified router advertisement and pass the result to `SetSLAAC`, and pass parsed neighbor frames to `Neighbor`. Call `Advance` at `Deadline` and recheck the deadline after every call. A new address is reserved and probed before `Config.OnChange` receives it; a conflict drops the candidate and declines its DHCP lease. Every method takes the current time from the caller instead of a clock. Its callbacks are `OnCheck`, `OnReserve`, `OnFinish` (which matches `pkt.DHCPClient.FinishLease` and its `pkt.LeaseEnd`) and `OnChange`. A failed reservation closes the monitor with `ErrConflict`. `RouterSolicitation` builds the initial solicitation, and `ProbeConfig.Start` probes static addresses on its own.
+
+## Link address binding
+
+`linkbinding` coordinates the IP addresses on the two ends of a virtual network interface. A provider offers a versioned configuration. The peer installs the addresses and gateways, reads them back and acknowledges the version. The provider echoes the acknowledgement. Each end then admits packets only on the confirmed addresses.
+
+```go
+source := func(context.Context) (linkbinding.Snapshot, error) {
+    return linkbinding.Snapshot{
+        Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.7/24")},
+    }, nil
+}
+provider, err := (linkbinding.Provider{}).Serve(ctx, toPeer, source)
+if err != nil {
+    return err
+}
+defer provider.Close()
+
+client, err := (linkbinding.Client{}).Attach(ctx, toProvider, linkbinding.IPDevice(dev))
+if err != nil {
+    return err
+}
+defer client.Close()
+```
+
+At each end, the transport reader passes every control message to `Receive` in order. Before forwarding a packet, compare its local address with `binding.Path(linkbinding.FamilyOf(ip)).Address.Addr()`; a zero prefix denies the family. Use `Preferred` to select an address for a new flow. The package example drives the complete exchange.
+
+- A `Snapshot` carries at most one address and gateway per family, the IPv4 address authority (`Server`) and optional DNS servers. Deadlines are `time.Time` values and the zero time is infinite. They travel as whole Unix seconds up to 2^62, so peers need comparable clocks. Deadlines are rounded down to whole seconds, so a change within one second keeps the version.
+- `Compose` merges independently sourced parts, such as static host prefixes and the `lanlease` DHCPv4 and SLAAC leases. Each part must be valid alone, and an address family may appear in only one part.
+- Call `Provider.Refresh` after the address source changes. Equal snapshots keep the current version.
+
+`Signal` sends one `Message` on an authenticated, ordered channel and honors its context. The transport owns framing and session identity; use a fresh channel for a new session. `Message.MarshalBinary` writes `ReceiptKind` (0) and the eight-byte big-endian `Version`, or `OfferKind` (1), the version and the full snapshot. The codec uses no other first byte, so a transport can carry its own messages on the same channel. A transport may also carry offers in its own handshake and build the `Message` itself. The first version defaults to a fresh random generation (`NewVersion`).
+
+A `Device` installs a complete `Plan` and verifies it. IP devices (`tunx.L3`) receive host prefixes; Ethernet devices (`tunx.L2`) receive subnet prefixes and gateways. `IPDevice` adapts an exclusively owned `tunx.Configurable`; platform-managed interfaces supply their own `Install` and `Verified` callbacks. A successful readback includes removal of obsolete addresses and routes in both families.
+
+A changed address, gateway or IPv4 authority loses its previous grant before installation. A shorter lifetime applies at once; an extension takes effect after confirmation. The other family keeps its earlier confirmed version. Failed readback and a missing echo are retried within the confirmation window. Each end sets its own `Config`: one second between retries and `DefaultTimeout` (fifteen seconds) to confirm by default. A timeout withdraws the pending addresses and, with no surviving family, closes the binding.
+
+`Client.OnChange` publishes the confirmed configuration and `Client.OnRetryError` reports install and readback errors. `Path` is safe to call concurrently, including from callbacks. Callbacks run serially and must not call a mutating binding method. `Close` cancels in-flight signal writes, stops timers and withdraws the device plan; check its result to detect a failed withdrawal. Context cancellation also cleans up. `Done` closes when cleanup finishes and `Err` reports the cause.
 
 ## Routing policy
 
