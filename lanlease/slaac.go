@@ -131,15 +131,16 @@ func (s SLAAC) Update(ra pkt.RouterAdvertisement, now time.Time, o SelectOptions
 	if s.Address.IsValid() && live(s.ValidUntil, now) && s.Router != ra.Router {
 		return s
 	}
-	if !live(s.ValidUntil, now) {
-		s = SLAAC{}
+	sel := s
+	if !live(sel.ValidUntil, now) {
+		sel = SLAAC{}
 	}
 	var gateway time.Time
 	if ra.Lifetime > 0 {
 		gateway = now.Add(ra.Lifetime)
 	}
-	if s.Router == ra.Router {
-		s.GatewayUntil = gateway
+	if sel.Router == ra.Router {
+		sel.GatewayUntil = gateway
 	}
 	mac := o.MAC
 	var best SLAAC
@@ -151,20 +152,20 @@ func (s SLAAC) Update(ra pkt.RouterAdvertisement, now time.Time, o SelectOptions
 		copy(ip[8:], []byte{mac[0] ^ 2, mac[1], mac[2], 0xff, 0xfe, mac[3], mac[4], mac[5]})
 		next := SLAAC{Address: netip.PrefixFrom(netip.AddrFrom16(ip), slaacBits), Router: ra.Router,
 			PreferredUntil: until(now, p.Preferred), ValidUntil: until(now, p.Valid), GatewayUntil: gateway}
-		if next.Address == s.Address {
-			s = next
+		if next.Address == sel.Address {
+			sel = next
 		}
 		if p.Preferred > 0 && (!best.Address.IsValid() || next.Address.Compare(best.Address) < 0) {
 			best = next
 		}
 	}
 	switch {
-	case s.Address.IsValid() && live(s.PreferredUntil, now):
-		return s
+	case sel.Address.IsValid() && live(sel.PreferredUntil, now):
+		return sel
 	case best.Address.IsValid():
 		return best
-	case s.Address.IsValid() && live(s.ValidUntil, now):
-		return s
+	case sel.Address.IsValid() && live(sel.ValidUntil, now):
+		return sel
 	}
 	return SLAAC{}
 }

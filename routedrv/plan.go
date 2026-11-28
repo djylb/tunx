@@ -17,14 +17,15 @@ type branch struct {
 
 func (b *branch) at(p netip.Prefix) *branch {
 	addr := p.Addr().AsSlice()
+	node := b
 	for i := range p.Bits() {
 		bit := addr[i/8] >> (7 - i%8) & 1
-		if b.child[bit] == nil {
-			b.child[bit] = new(branch)
+		if node.child[bit] == nil {
+			node.child[bit] = new(branch)
 		}
-		b = b.child[bit]
+		node = node.child[bit]
 	}
-	return b
+	return node
 }
 
 func children(p netip.Prefix) (netip.Prefix, netip.Prefix) {

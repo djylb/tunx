@@ -32,13 +32,39 @@ func ciPolicy() tunx.RouteConfig {
 
 var ciVia = []netip.Prefix{netip.MustParsePrefix("198.18.90.0/26"), netip.MustParsePrefix("2001:db8:90::/120")}
 
-func openCIPolicy(t *testing.T, name string, cfg tunx.RouteConfig) (func(), tunx.Router, tunx.Guard) {
+// claimPolicy claims the route policy for cfg and releases it when t ends.
+func claimPolicy(t *testing.T, cfg tunx.RouteConfig) func() {
 	t.Helper()
 	release, _, err := Claim(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(release)
+	return release
+}
+
+// openGuard opens the leak guard for cfg and closes it when t ends.
+func openGuard(t *testing.T, cfg tunx.RouteConfig) tunx.Guard {
+	t.Helper()
+	factory, err := Guard(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := factory(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := g.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return g
+}
+
+func openCIPolicy(t *testing.T, name string, cfg tunx.RouteConfig) (func(), tunx.Router, tunx.Guard) {
+	t.Helper()
+	release := claimPolicy(t, cfg)
 	factory, err := Router(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -52,19 +78,7 @@ func openCIPolicy(t *testing.T, name string, cfg tunx.RouteConfig) (func(), tunx
 			t.Error(err)
 		}
 	})
-	gf, err := Guard(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := gf(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := g.Close(); err != nil {
-			t.Error(err)
-		}
-	})
+	g := openGuard(t, cfg)
 	a, err := r.Set(1, ciVia, nil, netip.Addr{}, netip.Addr{})
 	if err != nil || a != (tunx.Applied{V4: 1, V6: 1}) {
 		t.Fatal(a, err)
@@ -459,24 +473,8 @@ func TestNativeEstablishedFlows(t *testing.T) {
 	cfg := ciPolicy()
 	cfg.PriorityBase += tunx.RoutePriorityCount
 	cfg.TransportPeers = []netip.AddrPort{netip.AddrPortFrom(dst, 40501)}
-	release, _, err := Claim(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(release)
-	factory, err := Guard(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	g, err := factory(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if e := g.Close(); e != nil {
-			t.Error(e)
-		}
-	})
+	claimPolicy(t, cfg)
+	g := openGuard(t, cfg)
 	checkFlows := statefulUplink(t, link.Name, dst)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
