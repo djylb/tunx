@@ -67,6 +67,8 @@ type byteBlob struct {
 	_ uint32 // size
 	_ *byte  // data
 }
+
+// sublayer mirrors a WFP C struct; its field order must match fwpmtypes.h, so it is not reordered for alignment.
 type sublayer struct {
 	key      windows.GUID
 	display  displayData
@@ -84,6 +86,8 @@ type condition struct {
 	match uint32
 	value wfpValue
 }
+
+// wfpFilter mirrors a WFP C struct; its field order must match fwpmtypes.h, so it is not reordered for alignment.
 type wfpFilter struct {
 	_          windows.GUID // filter key
 	display    displayData
@@ -202,6 +206,7 @@ func (f *firewall) intact(p *policy) (bool, error) {
 	return ok, err
 }
 
+// enumTemplate mirrors a WFP C struct; its field order must match fwpmtypes.h, so it is not reordered for alignment.
 type enumTemplate struct {
 	provider *windows.GUID
 	layer    windows.GUID

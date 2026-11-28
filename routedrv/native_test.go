@@ -4,6 +4,7 @@ package routedrv
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -539,4 +541,33 @@ func TestNativeEstablishedFlows(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("allowed-after")
+}
+
+// TestJournalDecodesEarlierFieldOrder checks that a journal file written
+// before the struct fields were reordered still decodes, because JSON object
+// members are matched by name and not by position.
+func TestJournalDecodesEarlierFieldOrder(t *testing.T) {
+	const old = `{"table":197,"routes":[{"link":7,"dst":"198.18.90.0/26","gateway":"192.0.2.1","scoped":true}],` +
+		`"metrics":[{"guid":"g","link":7,"v4":true,"metric":35,"automatic":1}],"firewall":{},"anchor":true}`
+	var got journal
+	if err := json.Unmarshal([]byte(old), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := journal{
+		Table:   197,
+		Routes:  []nativeRoute{{Link: 7, Dst: netip.MustParsePrefix("198.18.90.0/26"), Gateway: netip.MustParseAddr("192.0.2.1"), Scoped: true}},
+		Metrics: []metricBackup{{GUID: "g", Link: 7, V4: true, Metric: 35, Automatic: 1}},
+		Anchor:  true,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("decoded %+v, want %+v", got, want)
+	}
+	b, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var again journal
+	if err = json.Unmarshal(b, &again); err != nil || !reflect.DeepEqual(again, want) {
+		t.Fatalf("round trip %+v, %v", again, err)
+	}
 }

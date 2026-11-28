@@ -38,16 +38,16 @@ type routeTable map[nativeRoute]observedRoute
 type metricBackup struct {
 	GUID      string `json:"guid"`
 	Link      uint64 `json:"link"`
-	V4        bool   `json:"v4"`
 	Metric    uint32 `json:"metric"`
 	Automatic uint8  `json:"automatic"`
+	V4        bool   `json:"v4"`
 }
 
 type journal struct {
-	Table    uint32          `json:"table"`
 	Routes   []nativeRoute   `json:"routes"`
 	Metrics  []metricBackup  `json:"metrics"`
 	Firewall firewallJournal `json:"firewall"`
+	Table    uint32          `json:"table"`
 	Anchor   bool            `json:"anchor"`
 }
 
