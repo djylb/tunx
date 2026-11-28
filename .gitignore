@@ -2,3 +2,4 @@
 /tundrv/wintun/LICENSE-wintun.txt
 *.test
 *.exe
+.idea/
