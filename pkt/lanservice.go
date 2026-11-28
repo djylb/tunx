@@ -3,7 +3,6 @@ package pkt
 import (
 	"encoding/binary"
 	"net/netip"
-	"time"
 )
 
 // HostLANService identifies neighbor discovery and DHCP messages that may
@@ -45,8 +44,8 @@ func HostLANService(b []byte, f Frame) bool {
 		if client == (MAC{}) || IsGroup(client) || (f.Dst != BroadcastMAC && f.Dst != client) {
 			return false
 		}
-		m, valid := parseDHCP(body, client, time.Time{})
-		return valid && (m.typ == DHCPOffer || m.typ == DHCPAck || m.typ == DHCPNak)
+		m, valid := ParseDHCPReply(body, client)
+		return valid && (m.Type == DHCPOffer || m.Type == DHCPAck || m.Type == DHCPNak)
 	}
 	return false
 }

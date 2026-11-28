@@ -41,7 +41,7 @@ func Example() {
 	if err = m.SetSLAAC(now, m.SLAAC().Update(ra, now, lanlease.SelectOptions{MAC: mac})); err != nil {
 		panic(err)
 	}
-	lease := &pkt.Lease{
+	lease := &lanlease.Lease{
 		Addr:     netip.MustParsePrefix("192.0.2.7/24"),
 		Server:   netip.MustParseAddr("192.0.2.1"),
 		Acquired: now, Time: time.Hour,

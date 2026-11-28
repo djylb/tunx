@@ -9,8 +9,8 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `l2drv` | TAP devices, bridge and macvlan attachments, raw Ethernet neighbor ports | Linux |
 | `routedrv` | Route ownership, per-socket host routing, DNS and egress guards | Linux, macOS, Windows (amd64 and arm64) |
 | `ifplan` | Reconciliation and readback for addresses and routes on one interface | All |
-| `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4, ARP and IPv6 neighbor discovery | All |
-| `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 lease tracking on an Ethernet port | All |
+| `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4 codecs, ARP and IPv6 neighbor discovery | All |
+| `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 acquisition and renewal on an Ethernet port | All |
 | `linkbinding` | Versioned address offers, readback and acknowledgement between the two ends of a virtual interface | All |
 
 ## Open a packet device
@@ -75,11 +75,13 @@ On Windows, place `wintun.dll` beside the executable or install it in System32. 
 
 Use `l2drv.New` with a `Config` that selects a bridge or macvlan parent. A bridge shares one TAP across attached MAC addresses. Each macvlan address gets a private interface. Choose a prefix of at most six bytes. When recovering a prefix reserved exclusively for your instance, call the driver's `SweepMacvlans` before opening attachments. Recovery uses the link type and alias, including after a rename. `OpenUplink` binds neighbor discovery to an explicitly selected Ethernet link and on-link prefix.
 
-`pkt.ParseFrame` returns a decoded header for the supplied bytes. Pass that header alongside the same frame to helpers such as `Transport`, `GuardDrop` and `FrameNeighbor`. `pkt.NewDHCP` runs over caller-provided frame and lease callbacks. A nil clock uses system time. Supply a `pkt.Clock` to control retransmission and lease deadlines.
+`pkt.ParseFrame` returns a decoded header for the supplied bytes. Pass that header alongside the same frame to helpers such as `Transport`, `GuardDrop` and `FrameNeighbor`.
 
 ## LAN addresses
 
-`lanlease.Monitor` keeps the addresses of one station on an exclusively owned Ethernet port. Create it with `lanlease.New` and drive it from the port's event loop: pass `pkt.DHCPClient` lease changes to `DHCP`, update `Monitor.SLAAC()` with each verified router advertisement and pass the result to `SetSLAAC`, and pass parsed neighbor frames to `Neighbor`. Call `Advance` at `Deadline` and recheck the deadline after every call. A new address is reserved and probed before `Config.OnChange` receives it; a conflict drops the candidate and declines its DHCP lease. Every method takes the current time from the caller instead of a clock. Its callbacks are `OnCheck`, `OnReserve`, `OnFinish` (which matches `pkt.DHCPClient.FinishLease` and its `pkt.LeaseEnd`) and `OnChange`. A failed reservation closes the monitor with `ErrConflict`. `RouterSolicitation` builds the initial solicitation, and `ProbeConfig.Start` probes static addresses on its own.
+Create a DHCPv4 client with `lanlease.NewDHCP(lanlease.DHCPConfig{...})`. Supply `NextXID` for fresh transaction IDs, `OnSend` to transmit frames and `OnLease` to receive lease changes. Call `Advance(now)` to start discovery and at each nonzero `Deadline()`. Pass accepted input from `ParseReply` to `Receive(now, input)`, and call `LinkUp(now)` when frame transmission becomes available. Recheck the deadline after each event. `Close` withdraws the lease on shutdown. `FinishLease` sends a release or decline when the caller gives up an address.
+
+`lanlease.Monitor` keeps the addresses of one station on an exclusively owned Ethernet port. Create it with `lanlease.New` and drive it from the port's event loop: pass `DHCPClient` lease changes to `DHCP`, update `Monitor.SLAAC()` with each verified router advertisement and pass the result to `SetSLAAC`, and pass parsed neighbor frames to `Neighbor`. Call `Advance` at `Deadline` and recheck the deadline after every call. A new address is reserved and probed before `Config.OnChange` receives it; a conflict drops the candidate and declines its DHCP lease. Every method takes the current time from the caller instead of a clock. Its callbacks are `OnCheck`, `OnReserve`, `OnFinish` (which matches `DHCPClient.FinishLease` and its `lanlease.LeaseEnd`) and `OnChange`. A failed reservation closes the monitor with `ErrConflict`. `RouterSolicitation` builds the initial solicitation, and `ProbeConfig.Start` probes static addresses on its own.
 
 ## Link address binding
 

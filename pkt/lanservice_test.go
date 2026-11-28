@@ -1,41 +1,18 @@
 package pkt_test
 
 import (
-	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"testing"
 
+	"github.com/djylb/tunx/internal/testkit"
 	"github.com/djylb/tunx/pkt"
 )
 
 var (
 	routerLL = netip.MustParseAddr("fe80::1")
 	hostLL   = netip.MustParseAddr("fe80::2")
-	magic    = []byte{99, 130, 83, 99}
 )
-
-// bootp builds a BOOTP/DHCP body for the client MAC with the given options.
-func bootp(op byte, xid uint32, ciaddr, yiaddr netip.Addr, client pkt.MAC, giaddr uint32, opts ...[]byte) []byte {
-	m := make([]byte, 240, 300)
-	m[0], m[1], m[2] = op, 1, 6
-	binary.BigEndian.PutUint32(m[4:], xid)
-	if ciaddr.IsValid() {
-		a := ciaddr.As4()
-		copy(m[12:], a[:])
-	}
-	if yiaddr.IsValid() {
-		a := yiaddr.As4()
-		copy(m[16:], a[:])
-	}
-	binary.BigEndian.PutUint32(m[24:], giaddr)
-	copy(m[28:], client[:])
-	copy(m[236:], magic)
-	for _, o := range opts {
-		m = append(m, o...)
-	}
-	return append(m, 255)
-}
 
 func dhcpType(t byte) []byte { return []byte{53, 1, t} }
 
@@ -67,7 +44,7 @@ func routerAdvert(opt *pkt.MAC) []byte {
 func TestHostLANService(t *testing.T) {
 	server4 := addr4A
 	offer := func(client pkt.MAC, typ byte) []byte {
-		return udpEth(pkt.BroadcastMAC, macServer, ap(server4, 67), ap(netip.IPv4Unspecified(), 68), bootp(2, 1, netip.Addr{}, addr4B, client, 0, dhcpType(typ)))
+		return udpEth(pkt.BroadcastMAC, macServer, ap(server4, 67), ap(netip.IPv4Unspecified(), 68), testkit.BOOTP(2, 1, netip.Addr{}, addr4B, client, 0, dhcpType(typ)))
 	}
 	reply6 := func(typ byte, sid bool, sport, dport uint16) []byte {
 		return udpEth(macHost, macServer, ap(routerLL, sport), ap(hostLL, dport), dhcp6(typ, sid))
@@ -102,8 +79,8 @@ func TestHostLANService(t *testing.T) {
 		{"DHCPv4 discover", offer(macHost, 1), false},
 		{"DHCPv4 offer for a group MAC", offer(pkt.BroadcastMAC, 2), false},
 		{"DHCPv4 offer for the zero MAC", offer(pkt.MAC{}, 2), false},
-		{"DHCPv4 offer for another client", udpEth(macServer, macServer, ap(server4, 67), ap(addr4B, 68), bootp(2, 1, netip.Addr{}, addr4B, macHost, 0, dhcpType(2))), false},
-		{"DHCPv4 client port", udpEth(pkt.BroadcastMAC, macServer, ap(server4, 68), ap(netip.IPv4Unspecified(), 68), bootp(2, 1, netip.Addr{}, addr4B, macHost, 0, dhcpType(2))), false},
+		{"DHCPv4 offer for another client", udpEth(macServer, macServer, ap(server4, 67), ap(addr4B, 68), testkit.BOOTP(2, 1, netip.Addr{}, addr4B, macHost, 0, dhcpType(2))), false},
+		{"DHCPv4 client port", udpEth(pkt.BroadcastMAC, macServer, ap(server4, 68), ap(netip.IPv4Unspecified(), 68), testkit.BOOTP(2, 1, netip.Addr{}, addr4B, macHost, 0, dhcpType(2))), false},
 		{"DHCPv4 body too short", udpEth(pkt.BroadcastMAC, macServer, ap(server4, 67), ap(netip.IPv4Unspecified(), 68), make([]byte, 20)), false},
 		{"DHCPv6 advertise", reply6(2, true, 547, 546), true},
 		{"DHCPv6 reply", reply6(7, true, 547, 546), true},
@@ -168,12 +145,12 @@ func TestLANServiceRequestNeighbor(t *testing.T) {
 func TestLANServiceRequestDHCPv4(t *testing.T) {
 	server := addr4A
 	renew := func(opts ...[]byte) []byte {
-		return udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), bootp(1, 7, addr4B, netip.Addr{}, macServer, 0, append([][]byte{dhcpType(3)}, opts...)...))
+		return udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0, append([][]byte{dhcpType(3)}, opts...)...))
 	}
 	requested := []byte{50, 4, 192, 0, 2, 99}
 	serverID := []byte{54, 4, 192, 0, 2, 10}
 	other := func(src netip.Addr, mutate func(b []byte)) []byte {
-		body := bootp(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(3))
+		body := testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(3))
 		mutate(body)
 		return udpEth(macHost, macServer, ap(src, 68), ap(server, 67), body)
 	}
@@ -186,17 +163,17 @@ func TestLANServiceRequestDHCPv4(t *testing.T) {
 		{"renewing request with an unrelated option", renew([]byte{12, 2, 'a', 'b'}), true},
 		{"selecting request names a server", renew(serverID), false},
 		{"init-reboot request names an address", renew(requested), false},
-		{"discover", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), bootp(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(1))), false},
-		{"release", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), bootp(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(7))), false},
-		{"no message type", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), bootp(1, 7, addr4B, netip.Addr{}, macServer, 0)), false},
-		{"broadcast rebinding", udpEth(pkt.BroadcastMAC, macServer, ap(addr4B, 68), ap(server, 67), bootp(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(3))), false},
+		{"discover", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(1))), false},
+		{"release", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(7))), false},
+		{"no message type", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0)), false},
+		{"broadcast rebinding", udpEth(pkt.BroadcastMAC, macServer, ap(addr4B, 68), ap(server, 67), testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(3))), false},
 		{"ciaddr is not the source", other(netip.MustParseAddr("198.51.100.99"), func([]byte) {}), false},
 		{"chaddr is not the sender", other(addr4B, func(b []byte) { b[28] ^= 1 }), false},
 		{"relayed", other(addr4B, func(b []byte) { b[24] = 1 }), false},
 		{"reply opcode", other(addr4B, func(b []byte) { b[0] = 2 }), false},
 		{"bad magic", other(addr4B, func(b []byte) { b[236] = 0 }), false},
-		{"wrong ports", udpEth(macHost, macServer, ap(addr4B, 67), ap(server, 68), bootp(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(3))), false},
-		{"unspecified source", udpEth(macHost, macServer, ap(netip.IPv4Unspecified(), 68), ap(server, 67), bootp(1, 7, netip.Addr{}, netip.Addr{}, macServer, 0, dhcpType(3))), false},
+		{"wrong ports", udpEth(macHost, macServer, ap(addr4B, 67), ap(server, 68), testkit.BOOTP(1, 7, addr4B, netip.Addr{}, macServer, 0, dhcpType(3))), false},
+		{"unspecified source", udpEth(macHost, macServer, ap(netip.IPv4Unspecified(), 68), ap(server, 67), testkit.BOOTP(1, 7, netip.Addr{}, netip.Addr{}, macServer, 0, dhcpType(3))), false},
 		{"short body", udpEth(macHost, macServer, ap(addr4B, 68), ap(server, 67), make([]byte, 100)), false},
 	} {
 		address, renewal, ok := request(t, c.frame)

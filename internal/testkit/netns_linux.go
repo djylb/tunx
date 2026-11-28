@@ -1,4 +1,3 @@
-// Package testkit provides isolated network namespaces for driver tests.
 package testkit
 
 import (

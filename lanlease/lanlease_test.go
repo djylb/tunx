@@ -156,7 +156,7 @@ type monitorFixture struct {
 	now      time.Time
 	owned    []netip.Prefix
 	changes  []Leases
-	finishes []pkt.LeaseEnd
+	finishes []LeaseEnd
 	reserve  bool
 	refuse   bool
 	m        *Monitor
@@ -174,7 +174,7 @@ func newMonitor(t *testing.T, static ...netip.Prefix) *monitorFixture {
 			return true
 		},
 		OnChange: func(l Leases) error { f.changes = append(f.changes, l); return nil },
-		OnFinish: func(_ *pkt.Lease, end pkt.LeaseEnd) { f.finishes = append(f.finishes, end) },
+		OnFinish: func(_ *Lease, end LeaseEnd) { f.finishes = append(f.finishes, end) },
 	}
 	m, err := New(f.now, c)
 	if err != nil {
@@ -202,7 +202,7 @@ func (f *monitorFixture) next(t *testing.T) {
 	must(t, f.m.Advance(f.now))
 }
 
-func (f *monitorFixture) checkDuplicate(t *testing.T, l *pkt.Lease, ra SLAAC) {
+func (f *monitorFixture) checkDuplicate(t *testing.T, l *Lease, ra SLAAC) {
 	t.Helper()
 	m := f.m
 	must(t, m.DHCP(f.now, l))
@@ -216,7 +216,7 @@ func (f *monitorFixture) checkDuplicate(t *testing.T, l *pkt.Lease, ra SLAAC) {
 	}
 	consumed, e := m.Neighbor(f.now, n)
 	must(t, e)
-	if !consumed || !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseDecline}) || !slices.Equal(f.owned, []netip.Prefix{v6}) {
+	if !consumed || !slices.Equal(f.finishes, []LeaseEnd{LeaseDecline}) || !slices.Equal(f.owned, []netip.Prefix{v6}) {
 		t.Fatal(consumed, f.finishes, f.owned)
 	}
 	f.next(t)
@@ -225,7 +225,7 @@ func (f *monitorFixture) checkDuplicate(t *testing.T, l *pkt.Lease, ra SLAAC) {
 	}
 	f.reserve = false
 	must(t, m.DHCP(f.now, l))
-	if !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseDecline, pkt.LeaseDecline}) {
+	if !slices.Equal(f.finishes, []LeaseEnd{LeaseDecline, LeaseDecline}) {
 		t.Fatal(f.finishes)
 	}
 	f.reserve = true
@@ -234,7 +234,7 @@ func (f *monitorFixture) checkDuplicate(t *testing.T, l *pkt.Lease, ra SLAAC) {
 func TestMonitorRenewConflictExpire(t *testing.T) {
 	f := newMonitor(t)
 	m := f.m
-	l := &pkt.Lease{Addr: v4, Server: netip.MustParseAddr("192.0.2.1"), Acquired: f.now, Time: 15 * time.Second}
+	l := &Lease{Addr: v4, Server: netip.MustParseAddr("192.0.2.1"), Acquired: f.now, Time: 15 * time.Second}
 	ra := SLAAC{Address: v6, Router: netip.MustParseAddr("fe80::1"), GatewayUntil: at(103), PreferredUntil: at(108), ValidUntil: at(109)}
 	f.checkDuplicate(t, l, ra)
 	must(t, m.DHCP(f.now, l))
@@ -261,7 +261,7 @@ func TestMonitorRenewConflictExpire(t *testing.T) {
 	must(t, m.DHCP(f.now, l))
 	m.Close()
 	m.Close()
-	if len(f.owned) != 0 || !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseDecline, pkt.LeaseDecline, pkt.LeaseRelease}) {
+	if len(f.owned) != 0 || !slices.Equal(f.finishes, []LeaseEnd{LeaseDecline, LeaseDecline, LeaseRelease}) {
 		t.Fatal(f.owned, f.finishes)
 	}
 	if e := m.Advance(f.now); !errors.Is(e, net.ErrClosed) {
@@ -289,7 +289,7 @@ func TestReplacementDuringProbe(t *testing.T) {
 		t.Fatal(f.owned)
 	}
 	// A lease expiring before the quiet interval ends must never be published.
-	l := &pkt.Lease{Addr: v4, Server: netip.MustParseAddr("192.0.2.1"), Acquired: f.now, Time: time.Second / 2}
+	l := &Lease{Addr: v4, Server: netip.MustParseAddr("192.0.2.1"), Acquired: f.now, Time: time.Second / 2}
 	must(t, f.m.DHCP(f.now, l))
 	f.next(t)
 	if len(f.owned) != 0 || f.changes[len(f.changes)-1].DHCP != nil {
@@ -300,12 +300,12 @@ func TestReplacementDuringProbe(t *testing.T) {
 func TestMonitorChangeFailureReleasesOwnership(t *testing.T) {
 	f := newMonitor(t)
 	f.m.cfg.OnChange = func(Leases) error { return errFault }
-	l := &pkt.Lease{Addr: v4, Server: netip.MustParseAddr("192.0.2.1")}
+	l := &Lease{Addr: v4, Server: netip.MustParseAddr("192.0.2.1")}
 	must(t, f.m.DHCP(f.now, l))
 	if err := f.m.Advance(f.now.Add(time.Second)); !errors.Is(err, errFault) {
 		t.Fatal(err)
 	}
-	if len(f.owned) != 0 || !slices.Equal(f.finishes, []pkt.LeaseEnd{pkt.LeaseRelease}) {
+	if len(f.owned) != 0 || !slices.Equal(f.finishes, []LeaseEnd{LeaseRelease}) {
 		t.Fatal(f.owned, f.finishes)
 	}
 	if err := f.m.DHCP(f.now, nil); !errors.Is(err, net.ErrClosed) {
@@ -326,14 +326,14 @@ func TestMonitorValidation(t *testing.T) {
 		{Port: base.Port, MAC: base.MAC, Initial: Leases{SLAAC: SLAAC{Address: v4, Router: router}}},
 		{Port: base.Port, MAC: base.MAC, Initial: Leases{SLAAC: SLAAC{Address: v6, Router: v6.Addr()}}},
 		{Port: base.Port, MAC: base.MAC, Initial: Leases{SLAAC: SLAAC{Address: v6, Router: router, PreferredUntil: at(11), ValidUntil: at(10)}}},
-		{Port: base.Port, MAC: base.MAC, Initial: Leases{DHCP: &pkt.Lease{Addr: v4, Server: v4.Addr()}}},
+		{Port: base.Port, MAC: base.MAC, Initial: Leases{DHCP: &Lease{Addr: v4, Server: v4.Addr()}}},
 	} {
 		if _, err := New(at(100), c); !errors.Is(err, ErrInvalid) {
 			t.Fatal(c, err)
 		}
 	}
 	f := newMonitor(t, v6)
-	for _, l := range []*pkt.Lease{
+	for _, l := range []*Lease{
 		{Addr: v4, Server: server, Router: netip.MustParseAddr("fe80::1")},
 		{Addr: v4, Server: server, Router: netip.MustParseAddr("198.51.100.1")},
 		{Addr: v4, Server: server, DNS: []netip.Addr{v6.Addr()}},
@@ -365,11 +365,11 @@ func TestReservationFailureCloses(t *testing.T) {
 		static netip.Prefix
 		step   func(f *monitorFixture) error
 	}{
-		"dhcp":  {v6, func(f *monitorFixture) error { return f.m.DHCP(f.now, &pkt.Lease{Addr: v4, Server: server}) }},
+		"dhcp":  {v6, func(f *monitorFixture) error { return f.m.DHCP(f.now, &Lease{Addr: v4, Server: server}) }},
 		"slaac": {v4, func(f *monitorFixture) error { return f.m.SetSLAAC(f.now, ra) }},
 		"neighbor": {v6, func(f *monitorFixture) error {
 			f.refuse = false
-			must(t, f.m.DHCP(f.now, &pkt.Lease{Addr: v4, Server: server}))
+			must(t, f.m.DHCP(f.now, &Lease{Addr: v4, Server: server}))
 			f.refuse = true
 			_, err := f.m.Neighbor(f.now, pkt.Neighbor{Sender: v4.Addr()})
 			return err

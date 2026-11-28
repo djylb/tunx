@@ -195,17 +195,17 @@ func TestPFStateSelection(t *testing.T) {
 	peer := netip.AddrPortFrom(addr, 443)
 	p := &policy{links: map[uint64]*nativeRouter{1: {name: "utun9"}}}
 	for _, tc := range []struct {
-		direction, proto byte
-		port             uint16
 		iface            string
+		port             uint16
+		direction, proto byte
 		block, want      bool
 	}{
-		{1, unix.IPPROTO_TCP, 53, "en0", true, false},
-		{2, unix.IPPROTO_TCP, 443, "en0", true, false},
-		{2, unix.IPPROTO_TCP, 444, "en0", true, true},
-		{2, unix.IPPROTO_UDP, 53, "en0", false, true},
-		{2, unix.IPPROTO_TCP, 153, "en0", false, false},
-		{2, unix.IPPROTO_TCP, 53, "utun9", true, false},
+		{"en0", 53, 1, unix.IPPROTO_TCP, true, false},
+		{"en0", 443, 2, unix.IPPROTO_TCP, true, false},
+		{"en0", 444, 2, unix.IPPROTO_TCP, true, true},
+		{"en0", 53, 2, unix.IPPROTO_UDP, true, true},
+		{"en0", 153, 2, unix.IPPROTO_TCP, false, false},
+		{"utun9", 53, 2, unix.IPPROTO_TCP, true, false},
 	} {
 		var state [pfStateSize]byte
 		state[282], state[284], state[285] = unix.AF_INET, tc.proto, tc.direction

@@ -1,7 +1,8 @@
 // Package lanlease acquires and keeps addresses for a station on an
 // exclusively owned Ethernet port. It selects SLAAC addresses from router
 // advertisements, runs ARP and IPv6 duplicate address detection, and tracks
-// DHCPv4 renewal, router expiry and conflicts in the caller's event loop.
+// DHCPv4 acquisition and renewal, router expiry and conflicts in the
+// caller's event loop.
 //
 // The package outputs leases; turning them into an address plan is up to the
 // caller. All deadlines are time.Time values. A zero ValidUntil or
@@ -11,7 +12,7 @@
 // The package is a sans-IO state machine: it owns no timer or goroutine and
 // reads no clock, so it takes no timeshim.Clock. Every function and method
 // that depends on time takes the current time from the caller, which also
-// sleeps until Monitor.Deadline or Probe.Deadline.
+// schedules wakeups from the client, monitor and probe deadlines.
 package lanlease
 
 import (

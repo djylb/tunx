@@ -15,7 +15,7 @@ import (
 // SLAAC selection independently leaves that family to static configuration.
 type Leases struct {
 	// DHCP is the trusted IPv4 lease, or nil.
-	DHCP *pkt.Lease
+	DHCP *Lease
 	// SLAAC is the selected IPv6 address, or the zero value.
 	SLAAC SLAAC
 }
@@ -44,7 +44,7 @@ func (l Leases) addresses(base []netip.Prefix) []netip.Prefix {
 	return base
 }
 
-func cloneLease(l *pkt.Lease) *pkt.Lease {
+func cloneLease(l *Lease) *Lease {
 	if l == nil {
 		return nil
 	}
@@ -72,8 +72,8 @@ type Config struct {
 	OnReserve func([]netip.Prefix) bool
 	// OnFinish optionally ends a DHCP lease the monitor no longer uses,
 	// declining a conflicting address and releasing any other. The
-	// signature matches pkt.DHCPClient.FinishLease.
-	OnFinish func(*pkt.Lease, pkt.LeaseEnd)
+	// signature matches DHCPClient.FinishLease.
+	OnFinish func(*Lease, LeaseEnd)
 	// OnChange optionally receives each new set of probed, live leases. An
 	// error closes the monitor and is returned from the triggering call.
 	OnChange func(Leases) error
@@ -134,7 +134,7 @@ func (m *Monitor) staticFamily(v6 bool) bool {
 	return slices.ContainsFunc(m.static, func(p netip.Prefix) bool { return p.Addr().Is6() == v6 })
 }
 
-func (m *Monitor) validLease(l *pkt.Lease) bool {
+func (m *Monitor) validLease(l *Lease) bool {
 	a := l.Addr.Addr()
 	if m.staticFamily(false) || l.Time < 0 || !a.Is4() || !validPrefix(l.Addr) || !l.Server.Is4() || !host(l.Server) || l.Server == a {
 		return false
@@ -158,7 +158,7 @@ func (m *Monitor) reserve() bool {
 	return m.cfg.OnReserve(m.pending.addresses(m.active.addresses(slices.Clone(m.static))))
 }
 
-func (m *Monitor) finish(l *pkt.Lease, end pkt.LeaseEnd) {
+func (m *Monitor) finish(l *Lease, end LeaseEnd) {
 	if l != nil && m.cfg.OnFinish != nil {
 		m.cfg.OnFinish(l, end)
 	}
@@ -206,7 +206,7 @@ func (m *Monitor) SLAAC() SLAAC {
 
 // DHCP supplies an authenticated lease event. A nil lease withdraws IPv4.
 // A different address is reserved and probed before publication.
-func (m *Monitor) DHCP(now time.Time, l *pkt.Lease) error {
+func (m *Monitor) DHCP(now time.Time, l *Lease) error {
 	if m.closed {
 		return net.ErrClosed
 	}
@@ -218,9 +218,9 @@ func (m *Monitor) DHCP(now time.Time, l *pkt.Lease) error {
 		if end := l.Expiry(); !end.IsZero() && !now.Before(end) {
 			l = nil
 		} else if err := m.check(l.Addr); err != nil {
-			end := pkt.LeaseRelease
+			end := LeaseRelease
 			if errors.Is(err, ErrConflict) {
-				end = pkt.LeaseDecline
+				end = LeaseDecline
 			}
 			m.finish(l, end)
 			l = nil
@@ -249,7 +249,7 @@ func (m *Monitor) DHCP(now time.Time, l *pkt.Lease) error {
 	}
 	m.pending.DHCP = l
 	if !m.reserve() {
-		m.finish(l, pkt.LeaseDecline)
+		m.finish(l, LeaseDecline)
 		m.pending.DHCP = nil
 		if !m.reserve() {
 			return m.conflict()
@@ -381,7 +381,7 @@ func (m *Monitor) Neighbor(now time.Time, n pkt.Neighbor) (bool, error) {
 		return false, net.ErrClosed
 	}
 	if l := m.pending.DHCP; l != nil && n.Conflicts(l.Addr.Addr()) {
-		m.finish(l, pkt.LeaseDecline)
+		m.finish(l, LeaseDecline)
 		m.pending.DHCP, m.probe = nil, nil
 		if !m.reserve() {
 			return true, m.conflict()
@@ -398,7 +398,7 @@ func (m *Monitor) Neighbor(now time.Time, n pkt.Neighbor) (bool, error) {
 	next := m.active
 	switch {
 	case next.DHCP != nil && n.Sender == next.DHCP.Addr.Addr():
-		m.finish(next.DHCP, pkt.LeaseDecline)
+		m.finish(next.DHCP, LeaseDecline)
 		next.DHCP = nil
 	case next.SLAAC.Address.IsValid() && n.Sender == next.SLAAC.Address.Addr():
 		next.SLAAC = SLAAC{}
@@ -418,8 +418,8 @@ func (m *Monitor) Close() {
 		return
 	}
 	m.closed = true
-	m.finish(m.pending.DHCP, pkt.LeaseRelease)
-	m.finish(m.active.DHCP, pkt.LeaseRelease)
+	m.finish(m.pending.DHCP, LeaseRelease)
+	m.finish(m.active.DHCP, LeaseRelease)
 	if m.cfg.OnReserve != nil {
 		m.cfg.OnReserve(nil)
 	}
