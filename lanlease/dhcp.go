@@ -217,7 +217,7 @@ func (d *DHCPClient) bind(now time.Time, in DHCPInput) {
 	}
 	d.phase, d.deadline = dhcpBound, time.Time{}
 	if l.Time != 0 {
-		l.T1, l.T2 = l.Time/2, l.Time*7/8
+		l.T1, l.T2 = l.Time/2, l.Time-l.Time/8
 		if r.T2 != 0 && r.T2 < l.Time {
 			l.T2 = r.T2
 		}

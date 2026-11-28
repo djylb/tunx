@@ -253,3 +253,30 @@ func TestDHCPClientLinkUp(t *testing.T) {
 		t.Fatal("duplicate link-up sent another discovery")
 	}
 }
+
+func TestDHCPClientLongLeaseDeadlines(t *testing.T) {
+	f := newDHCPFixture(false)
+	discover := f.next(t, pkt.DHCPDiscover, pkt.BroadcastMAC, netip.IPv4Unspecified(), dhcpBroadcast)
+	xid := binary.BigEndian.Uint32(discover[4:])
+	f.reply(t, pkt.DHCPOffer, xid, dhcpServerIP, dhcpServerMAC)
+	f.next(t, pkt.DHCPRequest, pkt.BroadcastMAC, netip.IPv4Unspecified(), dhcpBroadcast)
+
+	body := testkit.BOOTP(2, xid, netip.Addr{}, dhcpAddress, dhcpHostMAC, 0,
+		[]byte{53, 1, pkt.DHCPAck}, []byte{51, 4, 0xff, 0xff, 0xff, 0xfe})
+	b := pkt.UDP4Frame(pkt.BroadcastMAC, dhcpServerMAC, dhcpServerIP, dhcpBroadcast, 67, 68, body)
+	in, consumed := f.client.ParseReply(b, dhcpFrame(t, b))
+	if !consumed {
+		t.Fatal("long lease ACK was not consumed")
+	}
+	f.client.Receive(f.now, in)
+	if len(f.leases) != 1 || f.leases[0] == nil {
+		t.Fatalf("long lease was not acquired: %v", f.leases)
+	}
+	l := f.leases[0]
+	if want := 0xfffffffe * time.Second; l.Time != want || l.T1 != want/2 || l.T2 != want-want/8 {
+		t.Fatalf("invalid long lease timing: lease %v, T1 %v, T2 %v", l.Time, l.T1, l.T2)
+	}
+	if !f.client.Deadline().Equal(f.now.Add(l.T1)) {
+		t.Fatalf("first deadline %v, want T1 %v", f.client.Deadline(), f.now.Add(l.T1))
+	}
+}
