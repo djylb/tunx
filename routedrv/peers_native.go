@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strconv"
 
 	"github.com/djylb/tunx"
 )
@@ -131,6 +132,61 @@ func (r *nativeRouter) SetTransportPeers(peers []netip.AddrPort) error {
 	if r.closed || p.released {
 		return net.ErrClosed
 	}
+	return p.setTransportPeers(peers)
+}
+
+func setTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
+	p, err := active(c)
+	if err != nil {
+		return err
+	}
+	p.Lock()
+	defer p.Unlock()
+	if p.released {
+		return net.ErrClosed
+	}
+	return p.setTransportPeers(peers)
+}
+
+func transportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
+	p, activeErr := active(c)
+	if activeErr != nil {
+		p = &policy{cfg: c}
+	}
+	p.Lock()
+	defer p.Unlock()
+	if p.released {
+		return 0, net.ErrClosed
+	}
+	if zone := addr.Zone(); zone != "" {
+		if i, parseErr := strconv.Atoi(zone); parseErr == nil {
+			ifc, ifaceErr := net.InterfaceByIndex(i)
+			if ifaceErr != nil {
+				return 0, ifaceErr
+			}
+			zone = ifc.Name
+		}
+		link, err := interfaceID(zone)
+		if err != nil {
+			return 0, err
+		}
+		if p.links[link] != nil {
+			return 0, errors.New("tunx: scoped transport interface is the tunnel")
+		}
+		return transportIndex(link)
+	}
+	tbl, err := readTable(addr.Is4(), c.Table)
+	if err != nil {
+		return 0, err
+	}
+	row, err := p.originalPath(addr, tbl)
+	if err != nil {
+		return 0, err
+	}
+	return transportIndex(row.Link)
+}
+
+func (p *policy) setTransportPeers(peers []netip.AddrPort) error {
 	cfg := p.cfg
 	cfg.TransportPeers = slices.Clone(peers)
 	if err := cfg.Validate(); err != nil {

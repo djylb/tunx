@@ -359,3 +359,5 @@ func scopeDefaults(p *policy, v4 bool, before routeTable, want map[nativeRoute]b
 }
 
 func pathMetric(_ nativeRoute, obs observedRoute) (uint64, error) { return uint64(obs.metric), nil }
+
+func transportIndex(link uint64) (int, error) { return int(link), nil }

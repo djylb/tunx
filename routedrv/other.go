@@ -3,6 +3,7 @@
 package routedrv
 
 import (
+	"net/netip"
 	"syscall"
 
 	"github.com/djylb/tunx"
@@ -21,3 +22,6 @@ func claim(_ tunx.RouteConfig) (func(), Swept, error) { return nil, Swept{}, tun
 func bindSocket(_ tunx.RouteConfig, _ string, _ int, _ syscall.RawConn) error {
 	return tunx.ErrNoDriver
 }
+
+func setTransportPeers(tunx.RouteConfig, []netip.AddrPort) error   { return tunx.ErrNoDriver }
+func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, tunx.ErrNoDriver }

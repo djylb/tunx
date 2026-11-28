@@ -221,3 +221,26 @@ func FinishPartialChecksum(b []byte) bool {
 	binary.BigEndian.PutUint16(l4[field:], sum)
 	return true
 }
+
+// RewriteTCP rewrites the address/port pair of both sides of
+// a previously validated unfragmented TCP packet.
+func RewriteTCP(b []byte, r Routed, src, dst netip.AddrPort) bool {
+	if r.Flow.Proto != ProtoTCP || r.Quote != nil || !src.IsValid() || !dst.IsValid() ||
+		src.Addr().Is4() != r.Flow.Src.Addr().Is4() || dst.Addr().Is4() != r.Flow.Dst.Addr().Is4() {
+		return false
+	}
+	off := 40
+	if r.Flow.Src.Addr().Is4() {
+		off = 20
+	}
+	if len(b) < off+20 || !RewriteAddr(b, false, src.Addr()) || !RewriteAddr(b, true, dst.Addr()) {
+		return false
+	}
+	h := b[off:]
+	var next [4]byte
+	binary.BigEndian.PutUint16(next[:2], src.Port())
+	binary.BigEndian.PutUint16(next[2:], dst.Port())
+	binary.BigEndian.PutUint16(h[16:], adjust(binary.BigEndian.Uint16(h[16:]), h[:4], next[:]))
+	copy(h[:4], next[:])
+	return true
+}

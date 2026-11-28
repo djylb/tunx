@@ -3,6 +3,7 @@
 package routedrv
 
 import (
+	"net/netip"
 	"slices"
 	"sync"
 	"syscall"
@@ -89,3 +90,12 @@ func bindSocket(c tunx.RouteConfig, _ string, _ int, conn syscall.RawConn) error
 		return unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, int(uint32(mark)&^c.Mark.Mask|c.Mark.Value))
 	})
 }
+
+func setTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
+	cfg, rules, err := claimedLinux(c)
+	if err != nil {
+		return err
+	}
+	return rules.SetTransportPeers(cfg, peers)
+}
+func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, nil }

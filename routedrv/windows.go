@@ -337,3 +337,10 @@ func pathMetric(row nativeRoute, obs observedRoute) (uint64, error) {
 	link, err := metricRow(row.Link, row.Dst.Addr().Is4())
 	return uint64(obs.metric) + uint64(link.Metric), err
 }
+
+func transportIndex(link uint64) (int, error) {
+	proc := windows.NewLazySystemDLL("iphlpapi.dll").NewProc("ConvertInterfaceLuidToIndex")
+	var index uint32
+	code, _, _ := proc.Call(uintptr(winip.Pointer(&link)), uintptr(winip.Pointer(&index)))
+	return int(index), winStatus(proc.Name, code)
+}

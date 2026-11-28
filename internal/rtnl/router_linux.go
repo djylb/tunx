@@ -196,11 +196,23 @@ func (r *Router) SetTransportPeers(peers []netip.AddrPort) error {
 	if r.fd <= 0 {
 		return net.ErrClosed
 	}
-	cfg := r.cfg
+	return rs.setTransportPeers(r.cfg, peers)
+}
+
+// SetTransportPeers updates the policy before any device has been opened.
+func (rs *Rules) SetTransportPeers(cfg tunx.RouteConfig, peers []netip.AddrPort) error {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	rs.initialized = true
+	return rs.setTransportPeers(cfg, peers)
+}
+
+func (rs *Rules) setTransportPeers(cfg tunx.RouteConfig, peers []netip.AddrPort) error {
 	cfg.TransportPeers = slices.Clone(peers)
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+
 	old := rs.peers
 	apply := func(list []netip.AddrPort) error {
 		rs.peers = list

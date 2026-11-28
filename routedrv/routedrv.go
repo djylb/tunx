@@ -4,6 +4,7 @@ package routedrv
 
 import (
 	"errors"
+	"net/netip"
 	"reflect"
 	"slices"
 	"syscall"
@@ -52,12 +53,23 @@ func BindSocket(c tunx.RouteConfig, network string, uplink int, conn syscall.Raw
 	return bindSocket(c, network, uplink, conn)
 }
 
-func socketOption(conn syscall.RawConn, set func(uintptr) error) error {
-	var sockErr error
-	if err := conn.Control(func(fd uintptr) { sockErr = set(fd) }); err != nil {
-		return err
+// SetTransportPeers updates the claimed policy and its guard before the
+// caller connects or sends datagrams to these endpoints.
+func SetTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
+	return setTransportPeers(c, peers)
+}
+
+// TransportInterface returns the physical interface index used by BindSocket.
+// Linux returns zero because it selects the original path with a socket mark.
+func TransportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() {
+		return 0, errors.New("tunx: invalid transport destination")
 	}
-	return sockErr
+	if err := c.Validate(); err != nil {
+		return 0, err
+	}
+	return transportInterface(c, addr)
 }
 
 func sameConfig(a, b tunx.RouteConfig) bool {
