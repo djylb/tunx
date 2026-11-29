@@ -42,8 +42,10 @@ func echoIPv4(d tunx.Device, peer netip.AddrPort) error {
 		if err != nil {
 			return err
 		}
-		// A newly configured interface can emit IPv6 discovery packets.
-		if n == 0 || buf[0]>>4 != 6 {
+		// A newly configured interface also carries traffic the system
+		// originates, such as IPv6 discovery and IGMP reports; wait for
+		// the datagram sent to peer.
+		if n == 0 || isUDPv4To(buf[:n], peer.Addr()) {
 			break
 		}
 	}
@@ -69,4 +71,10 @@ func echoIPv4(d tunx.Device, peer netip.AddrPort) error {
 		return fmt.Errorf("reflected payload %x", buf[:n])
 	}
 	return nil
+}
+
+// isUDPv4To reports whether p is an IPv4 UDP packet addressed to dst.
+func isUDPv4To(p []byte, dst netip.Addr) bool {
+	const udpProtocol = 17
+	return len(p) >= 20 && p[0]>>4 == 4 && p[9] == udpProtocol && netip.AddrFrom4([4]byte(p[16:20])) == dst
 }
