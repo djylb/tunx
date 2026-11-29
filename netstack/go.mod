@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208
-	github.com/djylb/tunx v0.0.0-20261129133433-a8c9c8f2529f
+	github.com/djylb/tunx v0.0.0-20261129145444-4457cbaa4c09
 	gvisor.dev/gvisor v0.0.0-20261129011809-32782732de2d
 )
 
