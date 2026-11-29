@@ -8,4 +8,4 @@ import (
 	"github.com/djylb/tunx"
 )
 
-func nativeOffload(tun.Device) tunx.Offload { return tunx.Offload{} }
+func nativeOffload(_ tun.Device) tunx.Offload { return tunx.Offload{} }
