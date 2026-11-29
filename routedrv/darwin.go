@@ -3,6 +3,7 @@
 package routedrv
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/djylb/lifecycle/rt"
 	"github.com/djylb/tunx"
 )
 
@@ -49,41 +51,42 @@ func bindSocket(_ tunx.RouteConfig, network string, index int, conn syscall.RawC
 }
 
 type policyStore struct {
-	root *os.Root
+	fsys *rt.OSFS
 	lock *os.File
 	path string
 }
 
 func lockPolicy(base uint32) (policyStore, error) {
 	// /var/run is root-owned and cleared on boot together with the kernel RIB.
-	root, err := os.OpenRoot("/var/run")
+	const dir = "/var/run"
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return policyStore{}, err
 	}
+	defer func() { _ = root.Close() }()
 	path := "tunx-route-" + strconv.FormatUint(uint64(base), 10)
 	f, err := root.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR|unix.O_NOFOLLOW, 0600)
 	if err != nil {
-		_ = root.Close()
 		return policyStore{}, err
 	}
 	if err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
 		_ = f.Close()
-		_ = root.Close()
 		if errors.Is(err, unix.EWOULDBLOCK) {
 			return policyStore{}, fmt.Errorf("tunx: policy %d is claimed: %w", base, fs.ErrExist)
 		}
 		return policyStore{}, err
 	}
-	return policyStore{root, f, path + ".json"}, nil
-}
-func (s policyStore) close() error          { return errors.Join(s.lock.Close(), s.root.Close()) }
-func (s policyStore) read() ([]byte, error) { return s.root.ReadFile(s.path) }
-func (s policyStore) write(b []byte) error {
-	path := s.path + ".new"
-	if err := s.root.WriteFile(path, b, 0600); err != nil {
-		return err
+	fsys, err := rt.OpenOSFS(dir)
+	if err != nil {
+		return policyStore{}, errors.Join(err, f.Close())
 	}
-	return s.root.Rename(path, s.path)
+	return policyStore{fsys: fsys, lock: f, path: path + ".json"}, nil
+}
+
+func (s policyStore) close() error          { return errors.Join(s.lock.Close(), s.fsys.Close()) }
+func (s policyStore) read() ([]byte, error) { return s.fsys.ReadFile(s.path) }
+func (s policyStore) write(b []byte) error {
+	return rt.Publish(s.fsys, s.path, bytes.NewReader(b), 0o600)
 }
 func (*policy) setMetric(_ uint64, _, _ bool) error { return nil }
 func (*policy) restoreMetric(_ metricBackup) error {
