@@ -1,6 +1,6 @@
 module github.com/djylb/tunx
 
-go 1.27.3
+go 1.27
 
 require (
 	github.com/djylb/lifecycle v0.0.0-20261129135747-b5e08c334767
