@@ -36,6 +36,35 @@ type Device interface {
 	MAC() net.HardwareAddr
 }
 
+// Headroom is the number of bytes to reserve before a packet for native
+// headers. It is sufficient on every supported platform.
+const Headroom = 16
+
+// Offload describes the offloads enabled when a device was opened. TSO and
+// USO indicate TCP and UDP segmentation, and GRO indicates write coalescing.
+type Offload struct{ TSO, USO, GRO bool }
+
+// BatchDevice moves packets between a device and reusable caller-owned
+// buffers. Implementations may use bytes before offset for native headers.
+// Use offset >= Headroom. A reader and writer may operate concurrently.
+type BatchDevice interface {
+	Device
+	// BatchSize is the preferred number of buffers for one operation.
+	BatchSize() int
+	// ReadBatch blocks for at least one packet and fills up to len(bufs)
+	// entries. Each buffer must be sized for a complete packet after offset.
+	// sizes must have at least len(bufs) entries. Only sizes[:n] is defined
+	// on return. A packet that does not fit is discarded.
+	ReadBatch(bufs [][]byte, sizes []int, offset int) (n int, err error)
+	// WriteBatch sends bufs[i][offset:] and returns a count of packets.
+	// Regions from offset through capacity must not overlap. The driver
+	// may modify these regions and reorder or extend entries in bufs while
+	// coalescing packets. On error, packets beyond the reported count
+	// may have been sent.
+	WriteBatch(bufs [][]byte, offset int) (n int, err error)
+	Offload() Offload
+}
+
 // Configurable is a device whose addresses and routes the program owns
 // (an interface its driver created): Configure sets exactly addrs and
 // routes on that interface and nothing else. A device handed in by a
@@ -170,10 +199,17 @@ type TUNOpener interface {
 
 // TUNFDOpener adopts an open layer 3 packet descriptor. On success the
 // device owns fd and closes it on Close. On error the caller retains fd.
-// Name and MTU describe the supplied device. packetInfo selects the native
-// four-byte packet header. The platform owns interface configuration.
+// Name and MTU describe the supplied device. The platform owns interface
+// configuration.
 type TUNFDOpener interface {
-	OpenTUNFD(fd int, c TunConfig, packetInfo bool) (Device, error)
+	OpenTUNFD(fd int, c TunConfig, o FDOptions) (Device, error)
+}
+
+// FDOptions describes the packet format of an inherited TUN descriptor.
+// The zero value expects raw IP packets.
+type FDOptions struct {
+	// PacketInfo enables the four-byte Linux tun_pi or BSD address family header.
+	PacketInfo bool
 }
 
 // TAPOpener creates layer 2 devices.

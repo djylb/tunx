@@ -1,0 +1,12 @@
+github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208 h1:VRHupVE4bEfCcKuNoNI+Y0jz44jQ9e3R4DSuXSNUCsE=
+github.com/djylb/timeshim v0.0.0-20261129010139-fb420a78a208/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
+github.com/djylb/tunx v0.0.0-20261128111625-4447aa34371d h1:sqmRcd5K+6Kccp6cIKzMGJkL8Ql4B0LXqNa38GuggNQ=
+github.com/djylb/tunx v0.0.0-20261128111625-4447aa34371d/go.mod h1:zYULJzn4IXUXAJvgIn2WsiyqNUQV0xOw/XgY203e+Cc=
+github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
+github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
+golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
+golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
+golang.org/x/time v0.7.0 h1:ntUhktv3OPE6TgYxXWv9vKvUSJyIFJlyohwbkEwPrKQ=
+golang.org/x/time v0.7.0/go.mod h1:3BpzKBy/shNhVucY/MWOyx10tF3SFh9QdLuxbVysPQM=
+gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c h1:m/r7OM+Y2Ty1sgBQ7Qb27VgIMBW8ZZhT4gLnUyDIhzI=
+gvisor.dev/gvisor v0.0.0-20250503011706-39ed1f5ac29c/go.mod h1:3r5CMtNQMKIvBlrmM9xWUNamjKBYPOWyXOjmg5Kts3g=

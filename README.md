@@ -13,6 +13,9 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 acquisition and renewal on an Ethernet port | All |
 | `linkbinding` | Versioned address offers, readback and acknowledgement between the two ends of a virtual interface | All |
 
+The separate [userspace IP stack module](netstack/README.md) provides packet
+and transport endpoints without a host interface.
+
 ## Open a packet device
 
 ```go
@@ -57,7 +60,7 @@ func adopt(driver tunx.Driver, fd int, mtu int, packetInfo bool) (tunx.Device, e
     if !ok {
         return nil, tunx.ErrNoDriver
     }
-    return opener.OpenTUNFD(fd, tunx.TunConfig{MTU: mtu}, packetInfo)
+    return opener.OpenTUNFD(fd, tunx.TunConfig{MTU: mtu}, tunx.FDOptions{PacketInfo: packetInfo})
 }
 ```
 
@@ -166,3 +169,28 @@ The complete claim, guard, router and dialer lifetime is shown in the [router ex
 ## Tests
 
 Run `go test -race -timeout=120s ./...`. Linux tests that create devices or modify routing tables create private network namespaces. To exercise these paths, run with namespace privileges, network administration capabilities and access to the TUN device. The elevated routing CI job runs on disposable macOS and Windows runners. It exercises device creation, route readback and repair, guard replacement and cleanup after process exit. The privileged routing test requires `TUNX_PRIVILEGED_CI=1`. CI runs the FreeBSD and OpenBSD tests inside native virtual machines, including the privileged TUN tests. To run those tests on either BSD, build with `go test -c -o tundrv.test ./tundrv` and run `sudo ./tundrv.test -test.v -test.timeout=90s`.
+
+### Batch packet I/O
+
+A TUN device can be used as a `tunx.BatchDevice`. Allocate `BatchSize()`
+buffers, reserve `tunx.Headroom` bytes at the start of each, and reuse the
+buffers and the lengths slice across calls. On native devices, reading into
+a full batch with at least `max(MTU, 1500) + 64` bytes after the headroom uses
+the caller's buffers directly when there are no pending packets. Consume only
+`bufs[i][tunx.Headroom : tunx.Headroom+sizes[i]]` for `i < n`.
+
+Build the write slices from those packet lengths. For TCP or UDP writes on
+Linux, leaving spare capacity after each packet lets the driver coalesce
+eligible segments into the original backing arrays. Use separate, reusable
+slice headers for writes and restore their lengths and order after each call.
+Check `Offload()` on the opened device before choosing batch sizes and buffer
+capacities for your workload. Inherited descriptors use one read buffer and
+individual IP packets.
+
+For a throughput estimate on a Linux target with private network namespaces
+and `/dev/net/tun`, run the TCP bridge benchmark as a user with permission to
+create and configure TUN interfaces:
+
+```sh
+go test ./tundrv -run '^$' -bench BenchmarkBatchTCPInNetns -benchmem
+```

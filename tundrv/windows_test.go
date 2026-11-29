@@ -111,6 +111,9 @@ func TestWindowsWintunElevated(t *testing.T) {
 			t.Fatalf("no route %v on %s", p, x.name)
 		}
 	}
+	if err := echoIPv4(pd, netip.AddrPortFrom(r4.Addr().Next(), 12345)); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cf.Configure(2, []netip.Prefix{a4}, nil); err != nil {
 		t.Fatal(err)
 	}

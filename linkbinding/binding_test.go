@@ -430,3 +430,21 @@ func TestEchoDeliveryAtDeadline(t *testing.T) {
 		t.Fatal("delivered echo lost its accepted version")
 	}
 }
+
+func TestScheduleAbsoluteExpiryAcrossClockAdvance(t *testing.T) {
+	start := time.Unix(100, 0)
+	clock := timeshim.NewFake(start)
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
+	b := &Binding{opts: Config{Clock: clock}, ctx: ctx, cancel: cancel, done: make(chan struct{}), version: 1, until: start.Add(time.Second)}
+	// Model advancement after the caller sampled now and before arming.
+	clock.Advance(time.Second / 2)
+	b.schedule(start, false)
+	if b.timer == nil {
+		t.Fatal("expiry timer was not armed")
+	}
+	clock.Advance(time.Second / 2)
+	if b.timer != nil || !errors.Is(b.Err(), ErrTimeout) {
+		t.Fatalf("expiry was not delivered at the absolute deadline: %v", b.Err())
+	}
+}

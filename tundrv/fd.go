@@ -20,13 +20,13 @@ var _ tunx.TUNFDOpener = (*Driver)(nil)
 // OpenTUNFD takes ownership of fd on success. c.Name is an optional label
 // and c.MTU is the declared MTU. The descriptor is put into nonblocking
 // mode. The provider configures the interface.
-// Set packetInfo for Linux tun_pi or a network-order address family header
+// Set o.PacketInfo for Linux tun_pi or a network-order address family header
 // on macOS and BSD. Supply individual IP packets with offload headers disabled.
-func (*Driver) OpenTUNFD(fd int, c tunx.TunConfig, packetInfo bool) (tunx.Device, error) {
+func (*Driver) OpenTUNFD(fd int, c tunx.TunConfig, o tunx.FDOptions) (tunx.Device, error) {
 	if err := validateMTU(c.MTU); err != nil {
 		return nil, err
 	}
-	d, err := adoptFD(fd, c, packetInfo)
+	d, err := adoptFD(fd, c, o.PacketInfo)
 	if err != nil {
 		return nil, err
 	}
@@ -36,17 +36,15 @@ func (*Driver) OpenTUNFD(fd int, c tunx.TunConfig, packetInfo bool) (tunx.Device
 // fdDevice has only packet I/O capabilities. Independent buffers allow one
 // reader and writer to run concurrently.
 type fdDevice struct {
-	file       *os.File
-	name       string
-	mtu        int
-	packetInfo bool
-	rmu        sync.Mutex
-	readBuf    []byte
-	wmu        sync.Mutex
-	writeBuf   []byte
+	file              *os.File
+	name              string
+	readBuf, writeBuf []byte
+	mtu               int
+	rmu, wmu          sync.Mutex
+	packetInfo        bool
 }
 
-const maxPacket = 65535
+var _ tunx.BatchDevice = (*fdDevice)(nil)
 
 func adoptFD(fd int, c tunx.TunConfig, packetInfo bool) (*fdDevice, error) {
 	if fd < 0 {
@@ -71,7 +69,20 @@ func adoptFD(fd int, c tunx.TunConfig, packetInfo bool) (*fdDevice, error) {
 	return d, nil
 }
 
+func (*fdDevice) BatchSize() int        { return 1 }
+func (*fdDevice) Offload() tunx.Offload { return tunx.Offload{} }
+
 func (d *fdDevice) Read(b []byte) (int, error) {
+	var sizes [1]int
+	_, err := d.ReadBatch([][]byte{b}, sizes[:], 0)
+	return sizes[0], err
+}
+
+func (d *fdDevice) ReadBatch(bufs [][]byte, sizes []int, offset int) (int, error) {
+	if err := packetReadArgs(bufs, sizes, offset); err != nil || len(bufs) == 0 {
+		return 0, err
+	}
+	b := bufs[0][offset:]
 	d.rmu.Lock()
 	defer d.rmu.Unlock()
 	n, err := d.file.Read(d.readBuf)
@@ -92,7 +103,8 @@ func (d *fdDevice) Read(b []byte) (int, error) {
 	if len(packet) > len(b) {
 		return 0, io.ErrShortBuffer
 	}
-	return copy(b, packet), nil
+	sizes[0] = copy(b, packet)
+	return 1, nil
 }
 
 func packetProtocol(first byte) uint32 {
@@ -107,31 +119,46 @@ func packetProtocol(first byte) uint32 {
 }
 
 func (d *fdDevice) Write(b []byte) (int, error) {
-	if len(b) > maxPacket {
-		return 0, errors.New("tunx: packet too large")
+	if _, err := d.WriteBatch([][]byte{b}, 0); err != nil {
+		return 0, err
 	}
-	if len(b) == 0 {
-		return 0, io.ErrShortBuffer
-	}
-	if !d.packetInfo {
-		return d.file.Write(b)
-	}
-	proto := packetProtocol(b[0])
-	if proto == 0 {
-		return 0, unix.EAFNOSUPPORT
+	return len(b), nil
+}
+
+func (d *fdDevice) WriteBatch(bufs [][]byte, offset int) (int, error) {
+	if err := packetWriteArgs(bufs, offset); err != nil {
+		return 0, err
 	}
 	d.wmu.Lock()
 	defer d.wmu.Unlock()
-	binary.BigEndian.PutUint32(d.writeBuf, proto)
-	n := copy(d.writeBuf[4:], b)
-	written, err := d.file.Write(d.writeBuf[:4+n])
-	if err != nil {
-		return 0, err
+	for i, b := range bufs {
+		if err := d.writePacket(b, offset); err != nil {
+			return i, err
+		}
 	}
-	if written != 4+n {
-		return 0, io.ErrShortWrite
+	return len(bufs), nil
+}
+
+func (d *fdDevice) writePacket(b []byte, offset int) error {
+	if !d.packetInfo {
+		_, err := d.file.Write(b[offset:])
+		return err
 	}
-	return n, nil
+	proto := packetProtocol(b[offset])
+	if proto == 0 {
+		return unix.EAFNOSUPPORT
+	}
+	if offset >= 4 {
+		b = b[offset-4:]
+	} else {
+		n := copy(d.writeBuf[4:], b[offset:])
+		b = d.writeBuf[:4+n]
+	}
+	binary.BigEndian.PutUint32(b, proto)
+	if _, err := d.file.Write(b); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (d *fdDevice) MTU() int              { return d.mtu }

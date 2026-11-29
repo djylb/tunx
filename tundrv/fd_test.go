@@ -6,10 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
-	"net"
-	"net/netip"
 	"os"
 	"testing"
 
@@ -32,10 +29,10 @@ func TestOpenTUNFD(t *testing.T) {
 			}
 			t.Cleanup(func() { _ = unix.Close(fd[1]) })
 			var op tunx.TUNFDOpener = new(Driver)
-			if _, err = op.OpenTUNFD(fd[0], tunx.TunConfig{}, tc.info); err == nil {
+			if _, err = op.OpenTUNFD(fd[0], tunx.TunConfig{}, tunx.FDOptions{PacketInfo: tc.info}); err == nil {
 				t.Fatal("accepted invalid MTU")
 			}
-			d, err := op.OpenTUNFD(fd[0], tunx.TunConfig{Name: "supplied", MTU: 1300}, tc.info)
+			d, err := op.OpenTUNFD(fd[0], tunx.TunConfig{Name: "supplied", MTU: 1300}, tunx.FDOptions{PacketInfo: tc.info})
 			if err != nil {
 				_ = unix.Close(fd[0])
 				t.Fatal(err)
@@ -81,6 +78,31 @@ func TestOpenTUNFD(t *testing.T) {
 					t.Fatalf("Read = %x, %v; want %x", buf[:n], e, b)
 				}
 			}
+			batch, ok := d.(tunx.BatchDevice)
+			if !ok || batch.BatchSize() != 1 || batch.Offload() != (tunx.Offload{}) {
+				t.Fatal("incorrect inherited device batching capabilities")
+			}
+			const head = tunx.Headroom
+			buf := make([]byte, head+3)
+			copy(buf[head:], []byte{0x45, 1, 2})
+			if n, err := batch.WriteBatch([][]byte{buf}, head); err != nil || n != 1 {
+				t.Fatalf("WriteBatch = %d, %v", n, err)
+			}
+			var raw [16]byte
+			n, err := unix.Read(fd[1], raw[:])
+			if err != nil || !bytes.HasSuffix(raw[:n], buf[head:]) ||
+				n != 3 && !tc.info || n != 7 && tc.info {
+				t.Fatalf("batch wire = %x, %v", raw[:n], err)
+			}
+			if _, err := unix.Write(fd[1], raw[:n]); err != nil {
+				t.Fatal(err)
+			}
+			clear(buf)
+			var sizes [1]int
+			if n, err := batch.ReadBatch([][]byte{buf}, sizes[:], head); err != nil || n != 1 ||
+				sizes[0] != 3 || !bytes.Equal(buf[head:], []byte{0x45, 1, 2}) {
+				t.Fatalf("ReadBatch = %d, %v, %v, %x", n, err, sizes, buf)
+			}
 			started := make(chan struct{})
 			done := make(chan error, 1)
 			go func() { close(started); _, err := d.Read(make([]byte, 1)); done <- err }()
@@ -96,49 +118,4 @@ func TestOpenTUNFD(t *testing.T) {
 			}
 		})
 	}
-}
-
-func echoIPv4(d tunx.Device, peer netip.AddrPort) error {
-	conn, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(peer))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	payload := []byte("packet from the private namespace")
-	if _, err = conn.Write(payload); err != nil {
-		return err
-	}
-	var buf [1500]byte
-	var n int
-	for {
-		n, err = d.Read(buf[:])
-		if err != nil {
-			return err
-		}
-		// A newly configured interface can emit IPv6 discovery packets.
-		if n == 0 || buf[0]>>4 != 6 {
-			break
-		}
-	}
-	const headerLen = 28 // IPv4 and UDP
-	if n != headerLen+len(payload) || buf[0] != 0x45 || buf[9] != unix.IPPROTO_UDP || !bytes.Equal(buf[headerLen:n], payload) {
-		return fmt.Errorf("unexpected IPv4 packet %x", buf[:n])
-	}
-	// Reflect the datagram. Swapping addresses preserves the IPv4 checksum.
-	src, dst := [4]byte(buf[12:16]), [4]byte(buf[16:20])
-	copy(buf[12:16], dst[:])
-	copy(buf[16:20], src[:])
-	buf[20], buf[21], buf[22], buf[23] = buf[22], buf[23], buf[20], buf[21]
-	buf[26], buf[27] = 0, 0
-	if _, err = d.Write(buf[:n]); err != nil {
-		return err
-	}
-	n, err = conn.Read(buf[:])
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(buf[:n], payload) {
-		return fmt.Errorf("reflected payload %x", buf[:n])
-	}
-	return nil
 }

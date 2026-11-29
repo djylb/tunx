@@ -476,7 +476,7 @@ func (b *Binding) schedule(now time.Time, retry bool) {
 		return
 	}
 	generation := b.generation
-	b.timer = b.opts.Clock.AfterFunc(max(next.Sub(b.opts.Clock.Now()), 0), func() {
+	b.timer = timeshim.AfterFuncAt(b.opts.Clock, next, func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		if b.closed || b.ctx.Err() != nil || b.generation != generation {

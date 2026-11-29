@@ -37,7 +37,7 @@ func exerciseTUNFD(flags uint16) (err error) {
 		return err
 	}
 	name := req.Name()
-	d, err := new(Driver).OpenTUNFD(fd, tunx.TunConfig{Name: name, MTU: 1300}, flags&unix.IFF_NO_PI == 0)
+	d, err := new(Driver).OpenTUNFD(fd, tunx.TunConfig{Name: name, MTU: 1300}, tunx.FDOptions{PacketInfo: flags&unix.IFF_NO_PI == 0})
 	if err != nil {
 		_ = unix.Close(fd)
 		return err

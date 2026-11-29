@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 
 	"golang.zx2c4.com/wireguard/tun"
@@ -14,9 +15,7 @@ import (
 	"github.com/djylb/tunx"
 )
 
-// offset is the headroom the native devices write their own headers
-// into (the Linux virtio header).
-const offset = 16
+const offset = tunx.Headroom
 
 func (dr *Driver) open(c tunx.TunConfig) (tunx.Device, error) {
 	d, err := dr.create(c)
@@ -35,31 +34,31 @@ func (dr *Driver) open(c tunx.TunConfig) (tunx.Device, error) {
 	return dev, nil
 }
 
-// dev adapts a native tun.Device (batched) to one packet per call.
+// dev exposes the native batch path and stages excess packets when a
+// caller supplies fewer buffers than a single native read can fill.
 type dev struct {
-	d    tun.Device
-	name string
-
-	plat platform
-
-	rmu   sync.Mutex
-	bufs  [][]byte
-	sizes []int
-	n, i  int
-
-	wmu  sync.Mutex
-	wbuf []byte
+	d        tun.Device
+	name     string
+	bufs     [][]byte
+	sizes    []int
+	wbuf     []byte
+	readErr  error
+	plat     platform
+	n, i     int
+	rmu, wmu sync.Mutex
+	offload  tunx.Offload
 }
 
+var _ tunx.BatchDevice = (*dev)(nil)
+
 func newDev(d tun.Device, name string, c tunx.TunConfig) (*dev, error) {
-	mtu := c.MTU
-	x := &dev{d: d, name: name}
+	x := &dev{d: d, name: name, offload: nativeOffload(d)}
 	bs := max(d.BatchSize(), 1)
 	x.bufs, x.sizes = make([][]byte, bs), make([]int, bs)
 	for i := range x.bufs {
-		x.bufs[i] = make([]byte, offset+max(mtu, 1500)+64)
+		x.bufs[i] = make([]byte, offset+max(c.MTU, 1500)+64)
 	}
-	x.wbuf = make([]byte, offset+65535)
+	x.wbuf = make([]byte, offset+maxPacket)
 	if err := x.plat.init(x, c); err != nil {
 		_ = closeTUN(d)
 		return nil, err
@@ -67,38 +66,98 @@ func newDev(d tun.Device, name string, c tunx.TunConfig) (*dev, error) {
 	return x, nil
 }
 
+func (x *dev) BatchSize() int        { return len(x.bufs) }
+func (x *dev) Offload() tunx.Offload { return x.offload }
+
 func (x *dev) Read(b []byte) (int, error) {
+	var sizes [1]int
+	_, err := x.ReadBatch([][]byte{b}, sizes[:], 0)
+	return sizes[0], err
+}
+
+func (x *dev) ReadBatch(bufs [][]byte, sizes []int, head int) (int, error) {
+	if err := packetReadArgs(bufs, sizes, head); err != nil || len(bufs) == 0 {
+		return 0, err
+	}
 	x.rmu.Lock()
 	defer x.rmu.Unlock()
-	for x.i >= x.n {
-		n, err := x.d.Read(x.bufs, x.sizes, offset)
-		if err != nil && n == 0 {
-			if errors.Is(err, tun.ErrTooManySegments) {
-				continue
-			}
+
+	if x.i == x.n {
+		if head >= offset && len(bufs) >= x.BatchSize() && x.directRead(bufs[:x.BatchSize()], head) {
+			return x.readNative(bufs[:x.BatchSize()], sizes[:x.BatchSize()], head)
+		}
+		n, err := x.readNative(x.bufs, x.sizes, offset)
+		if n == 0 {
 			return 0, err
 		}
-		x.n, x.i = n, 0
+		x.n, x.i, x.readErr = n, 0, err
 	}
-	p := x.bufs[x.i][offset : offset+x.sizes[x.i]]
-	x.i++
-	if len(b) < len(p) {
-		return 0, io.ErrShortBuffer
+
+	count := min(len(bufs), x.n-x.i)
+	for i, b := range bufs[:count] {
+		p := x.bufs[x.i][offset : offset+x.sizes[x.i]]
+		x.i++
+		if len(b)-head < len(p) {
+			return i, io.ErrShortBuffer
+		}
+		sizes[i] = copy(b[head:], p)
 	}
-	return copy(b, p), nil
+	if x.i == x.n {
+		return count, x.readErr
+	}
+	return count, nil
+}
+
+func (x *dev) directRead(bufs [][]byte, head int) bool {
+	for _, b := range bufs {
+		if len(b)-head < len(x.bufs[0])-offset {
+			return false
+		}
+	}
+	return true
+}
+
+func (x *dev) readNative(bufs [][]byte, sizes []int, head int) (int, error) {
+	for {
+		n, err := x.d.Read(bufs, sizes, head)
+		if n > 0 || (err != nil && !errors.Is(err, tun.ErrTooManySegments)) {
+			return n, err
+		}
+	}
 }
 
 func (x *dev) Write(b []byte) (int, error) {
-	if len(b) > len(x.wbuf)-offset {
-		return 0, errors.New("tunx: packet too large")
+	if err := packetWriteArgs([][]byte{b}, 0); err != nil {
+		return 0, err
 	}
 	x.wmu.Lock()
 	defer x.wmu.Unlock()
 	copy(x.wbuf[offset:], b)
-	if _, err := x.d.Write([][]byte{x.wbuf[:offset+len(b)]}, offset); err != nil {
+	if _, err := x.WriteBatch([][]byte{x.wbuf[: offset+len(b) : offset+len(b)]}, offset); err != nil {
 		return 0, err
 	}
 	return len(b), nil
+}
+
+func (x *dev) WriteBatch(bufs [][]byte, head int) (int, error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	if head < offset {
+		return 0, io.ErrShortBuffer
+	}
+	if err := packetWriteArgs(bufs, head); err != nil {
+		return 0, err
+	}
+	n, err := x.d.Write(bufs, head)
+	if runtime.GOOS == "linux" {
+		// The native Linux adapter returns bytes after coalescing.
+		if err != nil {
+			return 0, err
+		}
+		return len(bufs), nil
+	}
+	return n, err
 }
 
 // SetMTU resizes this device in place when its reader can still hold a

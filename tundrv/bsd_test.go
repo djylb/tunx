@@ -114,6 +114,9 @@ func TestNativeTUNRoot(t *testing.T) {
 			t.Fatalf("no route %v via %s", p, x.name)
 		}
 	}
+	if err := echoIPv4(pd, netip.AddrPortFrom(r4.Addr().Next(), 12345)); err != nil {
+		t.Fatal(err)
+	}
 	// Pass an independently owned descriptor to the unprivileged API.
 	raw, err := nativeFile(x).SyscallConn()
 	if err != nil {
@@ -124,7 +127,7 @@ func TestNativeTUNRoot(t *testing.T) {
 	if err = raw.Control(func(fd uintptr) { dup, dupErr = unix.Dup(int(fd)) }); err != nil || dupErr != nil {
 		t.Fatal(errors.Join(err, dupErr))
 	}
-	inherited, err := new(Driver).OpenTUNFD(dup, tunx.TunConfig{Name: x.name, MTU: x.MTU()}, true)
+	inherited, err := new(Driver).OpenTUNFD(dup, tunx.TunConfig{Name: x.name, MTU: x.MTU()}, tunx.FDOptions{PacketInfo: true})
 	if err != nil {
 		_ = unix.Close(dup)
 		t.Fatal(err)
