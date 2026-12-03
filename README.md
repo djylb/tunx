@@ -184,8 +184,17 @@ Linux, leaving spare capacity after each packet lets the driver coalesce
 eligible segments into the original backing arrays. Use separate, reusable
 slice headers for writes and restore their lengths and order after each call.
 Check `Offload()` on the opened device before choosing batch sizes and buffer
-capacities for your workload. Inherited descriptors use one read buffer and
-individual IP packets.
+capacities for your workload. Process the first `n` packets from a read before
+handling its error. On a write error, check the reported count and avoid
+retrying the batch blindly, since additional packets may already have been sent.
+
+Inherited descriptors report `BatchSize() == 1` and zero offload flags. A
+non-empty batch read receives at most one IP packet. Each IP packet can be up
+to 65,535 bytes, excluding any packet information header. An oversized read
+or a packet that cannot fit in the supplied buffer is discarded with
+`io.ErrShortBuffer`. Batch writes validate all payload lengths before sending,
+then send in order and stop at the first error. The returned count is the
+number of packets fully written.
 
 For a throughput estimate on a Linux target with private network namespaces
 and `/dev/net/tun`, run the TCP bridge benchmark as a user with permission to

@@ -61,7 +61,9 @@ func adoptFD(fd int, c tunx.TunConfig, packetInfo bool) (*fdDevice, error) {
 		name:       c.Name,
 		mtu:        c.MTU,
 		packetInfo: packetInfo,
-		readBuf:    make([]byte, maxPacket+4),
+		// Leave one extra byte to detect packets larger than the supported
+		// payload even when the descriptor truncates a read.
+		readBuf: make([]byte, maxPacket+4+1),
 	}
 	if packetInfo {
 		d.writeBuf = make([]byte, maxPacket+4)
@@ -100,7 +102,7 @@ func (d *fdDevice) ReadBatch(bufs [][]byte, sizes []int, offset int) (int, error
 			return 0, errors.New("tunx: invalid packet information header")
 		}
 	}
-	if len(packet) > len(b) {
+	if len(packet) > maxPacket || len(packet) > len(b) {
 		return 0, io.ErrShortBuffer
 	}
 	sizes[0] = copy(b, packet)
