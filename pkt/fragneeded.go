@@ -10,12 +10,14 @@ import (
 // be unzoned IPv6 global or link-local unicast addresses, with outerDst equal
 // to quoteSrc. The outer hop limit accounts for one forwarding hop. The
 // advertised MTU uses the received MTU and header size difference, or a
-// fallback plateau for an old-style report (RFC 7915 §4.2).
+// fallback plateau for an old-style report (RFC 7915 §4.2). A positive
+// nextHopMTU caps the result in IPv6 bytes before applying the IPv6 minimum.
+// Zero specifies no additional limit.
 //
 // It returns nil for malformed or unsupported input, including a truncated
 // UDP quote whose IPv4 checksum field is zero.
-func TranslateFragNeeded(b []byte, outerSrc, outerDst, quoteSrc, quoteDst netip.Addr) []byte {
-	if outerDst != quoteSrc {
+func TranslateFragNeeded(b []byte, outerSrc, outerDst, quoteSrc, quoteDst netip.Addr, nextHopMTU int) []byte {
+	if outerDst != quoteSrc || nextHopMTU < 0 {
 		return nil
 	}
 	for _, a := range [...]netip.Addr{outerSrc, outerDst, quoteDst} {
@@ -35,6 +37,10 @@ func TranslateFragNeeded(b []byte, outerSrc, outerDst, quoteSrc, quoteDst netip.
 		return nil
 	}
 	mtu = translatedFragMTU(mtu, total)
+	if nextHopMTU > 0 {
+		mtu = min(mtu, nextHopMTU)
+	}
+	mtu = max(ipv6MinMTU, mtu)
 
 	l4 := r.Quote[20:]
 	payloadLen := total - 20
@@ -97,7 +103,7 @@ func translateTransportChecksum(sum uint16, flow Flow, pseudo uint32, payloadLen
 
 func translatedFragMTU(mtu, total int) int {
 	if mtu != 0 {
-		return max(ipv6MinMTU, mtu+20)
+		return mtu + 20
 	}
 	// RFC 1191 §7 plateaus that can be below the IPv4 Total Length
 	// and at least the IPv6 minimum.

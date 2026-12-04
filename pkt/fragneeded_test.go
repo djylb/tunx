@@ -29,7 +29,7 @@ func fragNeeded(quote []byte, mtu uint16) []byte {
 }
 
 func translateFragNeeded(b []byte) []byte {
-	return pkt.TranslateFragNeeded(b, fragRouter6, addr6A, addr6A, addr6B)
+	return pkt.TranslateFragNeeded(b, fragRouter6, addr6A, addr6A, addr6B, 0)
 }
 
 func TestTranslateFragNeededUDP(t *testing.T) {
@@ -133,13 +133,13 @@ func TestTranslateFragNeededAddresses(t *testing.T) {
 		{}, addr4A, netip.MustParseAddr("::ffff:192.0.2.10"), addr6A.WithZone("eth0"),
 		netip.IPv6Unspecified(), netip.IPv6Loopback(), netip.MustParseAddr("ff02::1"),
 	} {
-		if pkt.TranslateFragNeeded(b, a, addr6A, addr6A, addr6B) != nil ||
-			pkt.TranslateFragNeeded(b, fragRouter6, a, a, addr6B) != nil ||
-			pkt.TranslateFragNeeded(b, fragRouter6, addr6A, addr6A, a) != nil {
+		if pkt.TranslateFragNeeded(b, a, addr6A, addr6A, addr6B, 0) != nil ||
+			pkt.TranslateFragNeeded(b, fragRouter6, a, a, addr6B, 0) != nil ||
+			pkt.TranslateFragNeeded(b, fragRouter6, addr6A, addr6A, a, 0) != nil {
 			t.Errorf("accepted address %v", a)
 		}
 	}
-	if pkt.TranslateFragNeeded(b, fragRouter6, addr6A, addr6B, addr6B) != nil {
+	if pkt.TranslateFragNeeded(b, fragRouter6, addr6A, addr6B, addr6B, 0) != nil {
 		t.Error("accepted a different destination and quote source")
 	}
 }
@@ -168,6 +168,39 @@ func TestTranslateFragNeededMTU(t *testing.T) {
 			mustRouted(t, out)
 			if mtu := binary.BigEndian.Uint32(out[44:48]); mtu != c.want {
 				t.Errorf("MTU %d, want %d", mtu, c.want)
+			}
+		})
+	}
+}
+
+func TestTranslateFragNeededNextHopMTU(t *testing.T) {
+	p := pkt.UDPPacket(ap(addr4A, 4000), ap(addr4B, 53), make([]byte, 1500))
+	setFragQuoteHeader(p)
+	for _, c := range []struct {
+		name string
+		cap  int
+		want uint32
+		mtu  uint16
+	}{
+		{name: "no cap", mtu: 1300, want: 1320},
+		{name: "reported MTU smaller", cap: 1350, mtu: 1300, want: 1320},
+		{name: "next hop smaller", cap: 1350, mtu: 1400, want: 1350},
+		{name: "IPv6 minimum", cap: 1200, mtu: 1400, want: 1280},
+		{name: "old style report", cap: 1350, want: 1350},
+		{name: "negative cap", cap: -1, mtu: 1300},
+		{name: "invalid report remains invalid", cap: 1350, mtu: 1528},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			out := pkt.TranslateFragNeeded(fragNeeded(p[:28], c.mtu), fragRouter6, addr6A, addr6A, addr6B, c.cap)
+			if c.want == 0 {
+				if out != nil {
+					t.Fatal("accepted invalid MTU input")
+				}
+				return
+			}
+			mustRouted(t, out)
+			if mtu := binary.BigEndian.Uint32(out[44:48]); mtu != c.want {
+				t.Fatalf("MTU %d, want %d", mtu, c.want)
 			}
 		})
 	}
