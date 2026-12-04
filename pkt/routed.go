@@ -147,13 +147,7 @@ func RewriteRouted(b []byte, r Routed, dst bool, outer, inner netip.Addr) bool {
 		return false
 	}
 	h, _ := ParseIP(b)
-	icmp := b[l4Offset(b):]
-	icmp[2], icmp[3] = 0, 0
-	var sum uint32
-	if h.Src.Is6() {
-		sum = Pseudo6(h.Src, h.Dst, ProtoICMPv6, len(icmp))
-	}
-	binary.BigEndian.PutUint16(icmp[2:], Checksum(icmp, sum))
+	setICMPChecksum(b[l4Offset(b):], h.Src, h.Dst)
 	return true
 }
 

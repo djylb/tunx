@@ -13,6 +13,11 @@ const (
 	ProtoICMPv6 = 58
 )
 
+const (
+	ipv6MinMTU     = 1280
+	maxICMPv6Quote = ipv6MinMTU - 40 - 8
+)
+
 // Header is the part of an IP packet the data plane looks at.
 type Header struct {
 	Src, Dst netip.Addr
@@ -85,7 +90,7 @@ func Unreachable(b []byte) []byte {
 	if h.Proto == ProtoICMPv6 && (len(b) < 41 || b[40] < 128 || b[40] >= 133 && b[40] <= 137) {
 		return nil
 	}
-	msg := make([]byte, 8+min(len(b), 1280-40-8))
+	msg := make([]byte, 8+min(len(b), maxICMPv6Quote))
 	msg[0] = 1 // no route to destination
 	copy(msg[8:], b)
 	binary.BigEndian.PutUint16(msg[2:], Checksum(msg, Pseudo6(h.Dst, h.Src, ProtoICMPv6, len(msg))))
@@ -111,19 +116,24 @@ func TooBig(p []byte, mtu int) []byte {
 		icmp[0], icmp[1] = 3, 4
 		binary.BigEndian.PutUint16(icmp[6:8], uint16(min(mtu, 0xffff)))
 		copy(icmp[8:], q)
-		binary.BigEndian.PutUint16(icmp[2:4], Checksum(icmp, 0))
+		setICMPChecksum(icmp, h.Dst, h.Src)
 		return IPv4Packet(h.Dst, h.Src, ProtoICMP, icmp)
 	}
 	if h.Proto == ProtoICMPv6 && len(p) > 40 && p[40] < 128 {
 		return nil // never answer an ICMPv6 error
 	}
-	q := p[:min(len(p), 1280-40-8)]
-	icmp := make([]byte, 8+len(q))
-	icmp[0] = 2
-	binary.BigEndian.PutUint32(icmp[4:8], uint32(mtu))
-	copy(icmp[8:], q)
-	binary.BigEndian.PutUint16(icmp[2:4], Checksum(icmp, Pseudo6(h.Dst, h.Src, ProtoICMPv6, len(icmp))))
-	return IPv6Packet(h.Dst, h.Src, ProtoICMPv6, icmp)
+	b := newPacketTooBig6(h.Dst, h.Src, mtu, len(p))
+	copy(b[48:], p)
+	setICMPChecksum(b[40:], h.Dst, h.Src)
+	return b
+}
+
+func newPacketTooBig6(src, dst netip.Addr, mtu, quoteLen int) []byte {
+	b := make([]byte, 40+8+min(quoteLen, maxICMPv6Quote))
+	putIPv6Header(b, src, dst, ProtoICMPv6, len(b)-40)
+	b[40] = 2
+	binary.BigEndian.PutUint32(b[44:48], uint32(mtu))
+	return b
 }
 
 func isICMPError4(p []byte) bool {
@@ -156,13 +166,17 @@ func IPv4Packet(src, dst netip.Addr, proto uint8, payload []byte) []byte {
 // next header proto (hop limit 64).
 func IPv6Packet(src, dst netip.Addr, proto uint8, payload []byte) []byte {
 	b := make([]byte, 40+len(payload))
+	putIPv6Header(b, src, dst, proto, len(payload))
+	copy(b[40:], payload)
+	return b
+}
+
+func putIPv6Header(b []byte, src, dst netip.Addr, proto uint8, payloadLen int) {
 	b[0], b[6], b[7] = 0x60, proto, 64
-	binary.BigEndian.PutUint16(b[4:6], uint16(len(payload)))
+	binary.BigEndian.PutUint16(b[4:6], uint16(payloadLen))
 	s, d := src.As16(), dst.As16()
 	copy(b[8:24], s[:])
 	copy(b[24:40], d[:])
-	copy(b[40:], payload)
-	return b
 }
 
 // Pseudo6 is the sum of the IPv6 pseudo header.
@@ -173,6 +187,15 @@ func Pseudo6(src, dst netip.Addr, proto uint8, n int) uint32 {
 		sum += uint32(binary.BigEndian.Uint16(s[i:])) + uint32(binary.BigEndian.Uint16(d[i:]))
 	}
 	return sum + uint32(n) + uint32(proto)
+}
+
+func setICMPChecksum(icmp []byte, src, dst netip.Addr) {
+	clear(icmp[2:4])
+	var sum uint32
+	if src.Is6() {
+		sum = Pseudo6(src, dst, ProtoICMPv6, len(icmp))
+	}
+	binary.BigEndian.PutUint16(icmp[2:4], Checksum(icmp, sum))
 }
 
 // Checksum is the Internet Checksum of b with an initial sum.
