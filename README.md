@@ -13,6 +13,7 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4 codecs, ARP and IPv6 neighbor discovery | All |
 | `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 acquisition and renewal on an Ethernet port | All |
 | `linkbinding` | Versioned address offers, readback and acknowledgement between the two ends of a virtual interface | All |
+| `wgbind` | WireGuard `conn.Bind` on one explicit local address over a caller-supplied listen function | All |
 
 The separate [userspace IP stack module](netstack/README.md) provides packet
 and transport endpoints without a host interface.
