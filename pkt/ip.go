@@ -70,31 +70,156 @@ func ParseIP(b []byte) (Header, bool) {
 	return h, false
 }
 
-// Unreachable returns a no-route ICMP error when the link cannot carry
-// the packet's family. Never answer ICMP errors or neighbor discovery.
-func Unreachable(b []byte) []byte {
-	h, ok := ParseIP(b)
-	if !ok || h.Frag || !h.Src.IsGlobalUnicast() || !h.Dst.IsGlobalUnicast() {
+// Unreach is the reason a destination unreachable error gives.
+type Unreach uint8
+
+const (
+	// NoRoute means the destination is not reachable (ICMP 3/0, ICMPv6 1/0).
+	NoRoute Unreach = iota
+	// AdminProhibited means policy forbids the destination (ICMP 3/13,
+	// ICMPv6 1/1).
+	AdminProhibited
+)
+
+// Unreachable returns the destination unreachable error for packet b with
+// reason why, sent from b's destination to its source and quoting as much
+// of b as the minimum MTU allows. It returns nil for ICMP errors, neighbor
+// discovery, non-first fragments, non-unicast addresses and malformed
+// packets.
+func Unreachable(b []byte, why Unreach) []byte {
+	h, l4, ok := replyable(b)
+	if !ok {
 		return nil
 	}
 	if h.Src.Is4() {
-		if h.Proto == ProtoICMP && (len(b) <= int(b[0]&15)*4 || isICMPError4(b)) {
-			return nil
+		msg := make([]byte, 8+min(len(b), l4.Off+8))
+		msg[0] = 3
+		if why == AdminProhibited {
+			msg[1] = 13
 		}
-		msg := make([]byte, 8+min(len(b), int(b[0]&15)*4+8))
-		msg[0] = 3 // destination network unreachable
 		copy(msg[8:], b)
 		binary.BigEndian.PutUint16(msg[2:], Checksum(msg, 0))
 		return IPv4Packet(h.Dst, h.Src, ProtoICMP, msg)
 	}
-	if h.Proto == ProtoICMPv6 && (len(b) < 41 || b[40] < 128 || b[40] >= 133 && b[40] <= 137) {
-		return nil
-	}
 	msg := make([]byte, 8+min(len(b), maxICMPv6Quote))
-	msg[0] = 1 // no route to destination
+	msg[0] = 1
+	if why == AdminProhibited {
+		msg[1] = 1
+	}
 	copy(msg[8:], b)
 	binary.BigEndian.PutUint16(msg[2:], Checksum(msg, Pseudo6(h.Dst, h.Src, ProtoICMPv6, len(msg))))
 	return IPv6Packet(h.Dst, h.Src, ProtoICMPv6, msg)
+}
+
+// Reset returns the TCP RST that refuses segment b (RFC 9293 §3.10.7.1),
+// sent from b's destination to its source: it carries b's acknowledgment
+// number as its sequence number when b has ACK set, and otherwise
+// acknowledges b's sequence space. It returns nil when b is not a TCP
+// segment, is itself a RST, has non-unicast addresses, or is a fragment
+// without ACK (its length is unknown).
+func Reset(b []byte) []byte {
+	h, l4, ok := replyable(b)
+	if !ok || l4.Proto != ProtoTCP || ipLen(b) < l4.Off+20 {
+		return nil
+	}
+	in := b[l4.Off:ipLen(b)]
+	doff := int(in[12]>>4) * 4
+	flags := in[13]
+	if flags&flagRST != 0 || doff < 20 || len(in) < doff {
+		return nil
+	}
+	seg := make([]byte, 20)
+	copy(seg[0:2], in[2:4])
+	copy(seg[2:4], in[0:2])
+	seg[12] = 5 << 4
+	if flags&flagACK != 0 {
+		copy(seg[4:8], in[8:12])
+		seg[13] = flagRST
+	} else {
+		if l4.Fragment || h.Src.Is4() && b[6]&0x20 != 0 {
+			return nil
+		}
+		n := uint32(len(in) - doff)
+		if flags&flagSYN != 0 {
+			n++
+		}
+		if flags&flagFIN != 0 {
+			n++
+		}
+		binary.BigEndian.PutUint32(seg[8:12], binary.BigEndian.Uint32(in[4:8])+n)
+		seg[13] = flagRST | flagACK
+	}
+	if h.Src.Is4() {
+		binary.BigEndian.PutUint16(seg[16:], Checksum(seg, pseudo4(h.Dst, h.Src, ProtoTCP, len(seg))))
+		return IPv4Packet(h.Dst, h.Src, ProtoTCP, seg)
+	}
+	binary.BigEndian.PutUint16(seg[16:], Checksum(seg, Pseudo6(h.Dst, h.Src, ProtoTCP, len(seg))))
+	return IPv6Packet(h.Dst, h.Src, ProtoTCP, seg)
+}
+
+// Reject returns the refusal a host gives for a packet policy forbids: a
+// TCP RST for a TCP segment, an administratively prohibited error
+// otherwise; nil where neither is due (see Reset and Unreachable), which
+// includes a TCP RST.
+func Reject(b []byte) []byte {
+	if r := Reset(b); r != nil {
+		return r
+	}
+	if l4 := ipTransport(b); l4.OK && l4.Proto == ProtoTCP {
+		return nil // a RST or a truncated segment: never answered
+	}
+	return Unreachable(b, AdminProhibited)
+}
+
+// TCP flags.
+const (
+	flagFIN = 0x01
+	flagSYN = 0x02
+	flagRST = 0x04
+	flagACK = 0x10
+)
+
+// replyable reads b for a reply from its destination: a unicast first
+// fragment that is not an ICMP error or neighbor discovery.
+func replyable(b []byte) (Header, L4, bool) {
+	h, ok := ParseIP(b)
+	l4 := ipTransport(b)
+	if !ok || !l4.OK || !l4.First || !h.Src.IsGlobalUnicast() || !h.Dst.IsGlobalUnicast() {
+		return h, l4, false
+	}
+	switch l4.Proto {
+	case ProtoICMP:
+		if h.Src.Is4() && (len(b) <= l4.Off || isICMPError4(b)) {
+			return h, l4, false
+		}
+	case ProtoICMPv6:
+		if h.Src.Is6() && (len(b) <= l4.Off || b[l4.Off] < 128 || b[l4.Off] >= 133 && b[l4.Off] <= 137) {
+			return h, l4, false
+		}
+	}
+	return h, l4, true
+}
+
+// ipLen is the length of IP packet b by its header, at most len(b).
+func ipLen(b []byte) int {
+	if b[0]>>4 == 4 {
+		return min(int(binary.BigEndian.Uint16(b[2:4])), len(b))
+	}
+	return min(40+int(binary.BigEndian.Uint16(b[4:6])), len(b))
+}
+
+// ipTransport is Transport for a bare IP packet.
+func ipTransport(b []byte) L4 {
+	if len(b) == 0 {
+		return L4{}
+	}
+	return Transport(b, Frame{IP: b[0] >> 4})
+}
+
+func pseudo4(src, dst netip.Addr, proto uint8, n int) uint32 {
+	s, d := src.As4(), dst.As4()
+	return uint32(binary.BigEndian.Uint16(s[:2])) + uint32(binary.BigEndian.Uint16(s[2:])) +
+		uint32(binary.BigEndian.Uint16(d[:2])) + uint32(binary.BigEndian.Uint16(d[2:])) + uint32(proto) + uint32(n)
 }
 
 // TooBig returns the ICMP reply for packet p that exceeds mtu: IPv4 "fragmentation needed" (type 3 code 4) when DF is set,

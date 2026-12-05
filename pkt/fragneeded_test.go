@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net/netip"
+	"strconv"
 	"testing"
 
 	"github.com/djylb/tunx/pkt"
@@ -87,7 +88,7 @@ func TestTranslateFragNeededQuoteBoundaries(t *testing.T) {
 	setFragQuoteHeader(p)
 	want := pkt.UDPPacket(ap(addr6A, 4000), ap(addr6B, 53), payload)
 	for _, n := range []int{0, 19, 20, 27, 28, 29, 1211, 1212, 1213, 1428, 1429} {
-		t.Run(fmt.Sprint(n), func(t *testing.T) {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			quote := append(bytes.Clone(p), 0)[:n]
 			out := translateFragNeeded(fragNeeded(quote, 1300))
 			if n < 28 || n > len(p) {

@@ -21,7 +21,7 @@ func TranslateFragNeeded(b []byte, outerSrc, outerDst, quoteSrc, quoteDst netip.
 		return nil
 	}
 	for _, a := range [...]netip.Addr{outerSrc, outerDst, quoteDst} {
-		if !a.Is6() || a.Is4In6() || a.Zone() != "" || !(a.IsGlobalUnicast() || a.IsLinkLocalUnicast()) {
+		if !a.Is6() || a.Is4In6() || a.Zone() != "" || !a.IsGlobalUnicast() && !a.IsLinkLocalUnicast() {
 			return nil
 		}
 	}

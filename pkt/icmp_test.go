@@ -1,6 +1,7 @@
 package pkt_test
 
 import (
+	"encoding/binary"
 	"fmt"
 	"net/netip"
 	"testing"
@@ -14,7 +15,7 @@ func udp(from, to netip.Addr, n int) []byte {
 
 func TestUnreachableIPv4(t *testing.T) {
 	orig := udp(addr4A, addr4B, 100)
-	reply := pkt.Unreachable(orig)
+	reply := pkt.Unreachable(orig, pkt.NoRoute)
 	h, ok := pkt.ParseIP(reply)
 	if !ok || h.Proto != pkt.ProtoICMP || h.Src != addr4B || h.Dst != addr4A {
 		t.Fatalf("reply header %+v, %v: want ICMP from the original destination to its source", h, ok)
@@ -29,14 +30,14 @@ func TestUnreachableIPv4(t *testing.T) {
 	if got := string(icmp[8:]); got != string(orig[:28]) {
 		t.Errorf("quote is %d bytes, want the original IP header and 8 bytes", len(icmp)-8)
 	}
-	if len(pkt.Unreachable(udp(addr4A, addr4B, 0))) != 20+8+28 {
+	if len(pkt.Unreachable(udp(addr4A, addr4B, 0), pkt.NoRoute)) != 20+8+28 {
 		t.Error("a packet with an 8 byte transport header is quoted completely")
 	}
 }
 
 func TestUnreachableIPv6(t *testing.T) {
 	orig := udp(addr6A, addr6B, 100)
-	reply := pkt.Unreachable(orig)
+	reply := pkt.Unreachable(orig, pkt.NoRoute)
 	h, ok := pkt.ParseIP(reply)
 	if !ok || h.Proto != pkt.ProtoICMPv6 || h.Src != addr6B || h.Dst != addr6A {
 		t.Fatalf("reply header %+v, %v: want ICMPv6 from the original destination to its source", h, ok)
@@ -51,7 +52,7 @@ func TestUnreachableIPv6(t *testing.T) {
 	if string(icmp[8:]) != string(orig) {
 		t.Error("a small packet is quoted completely")
 	}
-	if got := len(pkt.Unreachable(udp(addr6A, addr6B, 3000))); got != 1280 {
+	if got := len(pkt.Unreachable(udp(addr6A, addr6B, 3000), pkt.NoRoute)); got != 1280 {
 		t.Errorf("reply to a large packet is %d bytes, want the IPv6 minimum MTU 1280", got)
 	}
 }
@@ -95,7 +96,7 @@ func TestUnreachableRefusals(t *testing.T) {
 		{"empty", nil, false},
 		{"not IP", []byte{0x10, 0, 0}, false},
 	} {
-		if got := pkt.Unreachable(c.in) != nil; got != c.want {
+		if got := pkt.Unreachable(c.in, pkt.NoRoute) != nil; got != c.want {
 			t.Errorf("%s: error sent = %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -103,7 +104,7 @@ func TestUnreachableRefusals(t *testing.T) {
 
 func ExampleUnreachable() {
 	packet := pkt.UDPPacket(netip.MustParseAddrPort("192.0.2.10:4000"), netip.MustParseAddrPort("198.51.100.20:53"), []byte("query"))
-	reply := pkt.Unreachable(packet)
+	reply := pkt.Unreachable(packet, pkt.NoRoute)
 	h, _ := pkt.ParseIP(reply)
 	fmt.Printf("ICMP type %d from %s to %s\n", reply[20], h.Src, h.Dst)
 	// Output: ICMP type 3 from 198.51.100.20 to 192.0.2.10
@@ -137,4 +138,139 @@ func ExampleUnsolicitedNA() {
 	n, ok := pkt.ParseNeighbor(frame)
 	fmt.Println(ok, n.Reply, n.Target)
 	// Output: true true 2001:db8::1
+}
+
+func TestUnreachableAdminProhibited(t *testing.T) {
+	for _, c := range []struct {
+		in        []byte
+		typ, code byte
+		off       int
+	}{
+		{udp(addr4A, addr4B, 10), 3, 13, 20},
+		{udp(addr6A, addr6B, 10), 1, 1, 40},
+	} {
+		reply := pkt.Unreachable(c.in, pkt.AdminProhibited)
+		if len(reply) <= c.off || reply[c.off] != c.typ || reply[c.off+1] != c.code {
+			t.Errorf("reply %x: want type %d code %d", reply, c.typ, c.code)
+		}
+	}
+	// A non-first IPv6 fragment (fragment header with a non-zero offset).
+	frag := make([]byte, 16)
+	frag[0], frag[3] = pkt.ProtoUDP, 8
+	if pkt.Unreachable(pkt.IPv6Packet(addr6A, addr6B, 44, frag), pkt.AdminProhibited) != nil {
+		t.Error("a non-first IPv6 fragment is answered")
+	}
+}
+
+// tcpSeg builds a TCP segment from a:1000 to b:80 with flags, sequence
+// and acknowledgment numbers and n payload bytes.
+func tcpSeg(a, b netip.Addr, flags byte, seq, ack uint32, n int) []byte {
+	seg := make([]byte, 20+n)
+	binary.BigEndian.PutUint16(seg[0:], 1000)
+	binary.BigEndian.PutUint16(seg[2:], 80)
+	binary.BigEndian.PutUint32(seg[4:], seq)
+	binary.BigEndian.PutUint32(seg[8:], ack)
+	seg[12], seg[13] = 5<<4, flags
+	if a.Is4() {
+		return pkt.IPv4Packet(a, b, pkt.ProtoTCP, seg)
+	}
+	return pkt.IPv6Packet(a, b, pkt.ProtoTCP, seg)
+}
+
+func TestReset(t *testing.T) {
+	const syn, ack, psh, rst = 0x02, 0x10, 0x08, 0x04
+	for _, fam := range [][2]netip.Addr{{addr4A, addr4B}, {addr6A, addr6B}} {
+		a, b := fam[0], fam[1]
+		for _, c := range []struct {
+			flags            byte
+			n                int
+			seq, ack, flags2 uint32
+		}{
+			{syn, 0, 0, 101, rst | ack},  // SYN: acknowledge seq+1
+			{psh | ack, 10, 500, 0, rst}, // ACK set: seq = their ack
+			{psh, 10, 0, 110, rst | ack}, // no ACK: acknowledge the data
+		} {
+			reply := pkt.Reset(tcpSeg(a, b, c.flags, 100, 500, c.n))
+			h, ok := pkt.ParseIP(reply)
+			if !ok || h.Proto != pkt.ProtoTCP || h.Src != b || h.Dst != a {
+				t.Fatalf("reply header %+v, %v", h, ok)
+			}
+			off := 20
+			var sum uint32
+			if a.Is6() {
+				off = 40
+				sum = pkt.Pseudo6(b, a, pkt.ProtoTCP, 20)
+			} else {
+				s, d := b.As4(), a.As4()
+				sum = uint32(binary.BigEndian.Uint16(s[:2])) + uint32(binary.BigEndian.Uint16(s[2:])) +
+					uint32(binary.BigEndian.Uint16(d[:2])) + uint32(binary.BigEndian.Uint16(d[2:])) + pkt.ProtoTCP + 20
+			}
+			seg := reply[off:]
+			if pkt.Checksum(seg, sum) != 0 {
+				t.Error("RST checksum is invalid")
+			}
+			if binary.BigEndian.Uint16(seg) != 80 || binary.BigEndian.Uint16(seg[2:]) != 1000 {
+				t.Error("RST ports are not swapped")
+			}
+			if got := [3]uint32{binary.BigEndian.Uint32(seg[4:]), binary.BigEndian.Uint32(seg[8:]), uint32(seg[13])}; got != [3]uint32{c.seq, c.ack, c.flags2} {
+				t.Errorf("flags %#x: seq/ack/flags %v, want %v", c.flags, got, [3]uint32{c.seq, c.ack, c.flags2})
+			}
+		}
+		if pkt.Reset(tcpSeg(a, b, rst, 1, 0, 0)) != nil {
+			t.Error("a RST is answered")
+		}
+		if pkt.Reset(udp(a, b, 8)) != nil {
+			t.Error("UDP is answered with a RST")
+		}
+	}
+}
+
+func TestReject(t *testing.T) {
+	if r := pkt.Reject(tcpSeg(addr4A, addr4B, 0x02, 1, 0, 0)); len(r) != 40 || r[9] != pkt.ProtoTCP {
+		t.Errorf("TCP SYN: reply %x, want a RST", r)
+	}
+	if r := pkt.Reject(tcpSeg(addr6A, addr6B, 0x04, 1, 0, 0)); r != nil {
+		t.Errorf("TCP RST: reply %x, want none", r)
+	}
+	if r := pkt.Reject(udp(addr6A, addr6B, 8)); len(r) < 42 || r[40] != 1 || r[41] != 1 {
+		t.Errorf("UDP: reply %x, want administratively prohibited", r)
+	}
+}
+
+func ExampleReject() {
+	packet := pkt.UDPPacket(netip.MustParseAddrPort("192.0.2.10:4000"), netip.MustParseAddrPort("198.51.100.20:53"), []byte("query"))
+	reply := pkt.Reject(packet)
+	fmt.Printf("ICMP type %d code %d\n", reply[20], reply[21])
+	// Output: ICMP type 3 code 13
+}
+
+func TestResetEdges(t *testing.T) {
+	// Options: the data offset is 6 words, 4 bytes of payload follow.
+	opt := tcpSeg(addr4A, addr4B, 0x02, 100, 0, 8)
+	opt[20+12] = 6 << 4
+	opt[2], opt[3] = 0, 48 // IP total length: 4 bytes of trailing padding
+	opt = append(opt, 0, 0, 0, 0)
+	if r := pkt.Reset(opt); len(r) != 40 || binary.BigEndian.Uint32(r[28:]) != 100+4+1 {
+		t.Errorf("options and padding: reply %x, want ack 105", r)
+	}
+	// IPv6 hop-by-hop header before TCP.
+	seg := tcpSeg(addr6A, addr6B, 0x02, 7, 0, 0)[40:]
+	hbh := append([]byte{pkt.ProtoTCP, 0, 1, 4, 0, 0, 0, 0}, seg...)
+	if r := pkt.Reset(pkt.IPv6Packet(addr6A, addr6B, 0, hbh)); len(r) != 60 || binary.BigEndian.Uint32(r[48:]) != 8 {
+		t.Errorf("hop-by-hop: reply %x, want a RST acknowledging 8", r)
+	}
+	// First fragments: no ACK, the length is unknown.
+	mf := tcpSeg(addr4A, addr4B, 0x02, 1, 0, 0)
+	mf[6] |= 0x20
+	fh := append([]byte{pkt.ProtoTCP, 0, 0, 1, 0, 0, 0, 1}, seg...)
+	for name, p := range map[string][]byte{
+		"IPv4 first fragment": mf,
+		"IPv6 first fragment": pkt.IPv6Packet(addr6A, addr6B, 44, fh),
+		"truncated header":    tcpSeg(addr4A, addr4B, 0x02, 1, 0, 0)[:30],
+		"bad data offset":     func() []byte { p := tcpSeg(addr4A, addr4B, 0x02, 1, 0, 0); p[32] = 4 << 4; return p }(),
+	} {
+		if r := pkt.Reject(p); r != nil {
+			t.Errorf("%s: reply %x, want none", name, r)
+		}
+	}
 }
