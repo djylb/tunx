@@ -15,7 +15,7 @@ func udp(from, to netip.Addr, n int) []byte {
 
 func TestUnreachableIPv4(t *testing.T) {
 	orig := udp(addr4A, addr4B, 100)
-	reply := pkt.Unreachable(orig, pkt.NoRoute)
+	reply := pkt.Unreachable(orig)
 	h, ok := pkt.ParseIP(reply)
 	if !ok || h.Proto != pkt.ProtoICMP || h.Src != addr4B || h.Dst != addr4A {
 		t.Fatalf("reply header %+v, %v: want ICMP from the original destination to its source", h, ok)
@@ -30,14 +30,14 @@ func TestUnreachableIPv4(t *testing.T) {
 	if got := string(icmp[8:]); got != string(orig[:28]) {
 		t.Errorf("quote is %d bytes, want the original IP header and 8 bytes", len(icmp)-8)
 	}
-	if len(pkt.Unreachable(udp(addr4A, addr4B, 0), pkt.NoRoute)) != 20+8+28 {
+	if len(pkt.Unreachable(udp(addr4A, addr4B, 0))) != 20+8+28 {
 		t.Error("a packet with an 8 byte transport header is quoted completely")
 	}
 }
 
 func TestUnreachableIPv6(t *testing.T) {
 	orig := udp(addr6A, addr6B, 100)
-	reply := pkt.Unreachable(orig, pkt.NoRoute)
+	reply := pkt.Unreachable(orig)
 	h, ok := pkt.ParseIP(reply)
 	if !ok || h.Proto != pkt.ProtoICMPv6 || h.Src != addr6B || h.Dst != addr6A {
 		t.Fatalf("reply header %+v, %v: want ICMPv6 from the original destination to its source", h, ok)
@@ -52,7 +52,7 @@ func TestUnreachableIPv6(t *testing.T) {
 	if string(icmp[8:]) != string(orig) {
 		t.Error("a small packet is quoted completely")
 	}
-	if got := len(pkt.Unreachable(udp(addr6A, addr6B, 3000), pkt.NoRoute)); got != 1280 {
+	if got := len(pkt.Unreachable(udp(addr6A, addr6B, 3000))); got != 1280 {
 		t.Errorf("reply to a large packet is %d bytes, want the IPv6 minimum MTU 1280", got)
 	}
 }
@@ -96,7 +96,7 @@ func TestUnreachableRefusals(t *testing.T) {
 		{"empty", nil, false},
 		{"not IP", []byte{0x10, 0, 0}, false},
 	} {
-		if got := pkt.Unreachable(c.in, pkt.NoRoute) != nil; got != c.want {
+		if got := pkt.Unreachable(c.in) != nil; got != c.want {
 			t.Errorf("%s: error sent = %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -104,7 +104,7 @@ func TestUnreachableRefusals(t *testing.T) {
 
 func ExampleUnreachable() {
 	packet := pkt.UDPPacket(netip.MustParseAddrPort("192.0.2.10:4000"), netip.MustParseAddrPort("198.51.100.20:53"), []byte("query"))
-	reply := pkt.Unreachable(packet, pkt.NoRoute)
+	reply := pkt.Unreachable(packet)
 	h, _ := pkt.ParseIP(reply)
 	fmt.Printf("ICMP type %d from %s to %s\n", reply[20], h.Src, h.Dst)
 	// Output: ICMP type 3 from 198.51.100.20 to 192.0.2.10
@@ -140,7 +140,7 @@ func ExampleUnsolicitedNA() {
 	// Output: true true 2001:db8::1
 }
 
-func TestUnreachableAdminProhibited(t *testing.T) {
+func TestProhibited(t *testing.T) {
 	for _, c := range []struct {
 		in        []byte
 		typ, code byte
@@ -149,7 +149,7 @@ func TestUnreachableAdminProhibited(t *testing.T) {
 		{udp(addr4A, addr4B, 10), 3, 13, 20},
 		{udp(addr6A, addr6B, 10), 1, 1, 40},
 	} {
-		reply := pkt.Unreachable(c.in, pkt.AdminProhibited)
+		reply := pkt.Prohibited(c.in)
 		if len(reply) <= c.off || reply[c.off] != c.typ || reply[c.off+1] != c.code {
 			t.Errorf("reply %x: want type %d code %d", reply, c.typ, c.code)
 		}
@@ -157,7 +157,7 @@ func TestUnreachableAdminProhibited(t *testing.T) {
 	// A non-first IPv6 fragment (fragment header with a non-zero offset).
 	frag := make([]byte, 16)
 	frag[0], frag[3] = pkt.ProtoUDP, 8
-	if pkt.Unreachable(pkt.IPv6Packet(addr6A, addr6B, 44, frag), pkt.AdminProhibited) != nil {
+	if pkt.Prohibited(pkt.IPv6Packet(addr6A, addr6B, 44, frag)) != nil {
 		t.Error("a non-first IPv6 fragment is answered")
 	}
 }

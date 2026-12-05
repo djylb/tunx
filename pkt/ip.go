@@ -70,42 +70,31 @@ func ParseIP(b []byte) (Header, bool) {
 	return h, false
 }
 
-// Unreach is the reason a destination unreachable error gives.
-type Unreach uint8
+// Unreachable returns the "no route" destination unreachable error for
+// packet b (ICMP 3/0, ICMPv6 1/0), sent from b's destination to its source
+// and quoting as much of b as the minimum MTU allows. It returns nil for
+// ICMP errors, neighbor discovery, non-first fragments, non-unicast
+// addresses and malformed packets.
+func Unreachable(b []byte) []byte { return unreachable(b, 0, 0) }
 
-const (
-	// NoRoute means the destination is not reachable (ICMP 3/0, ICMPv6 1/0).
-	NoRoute Unreach = iota
-	// AdminProhibited means policy forbids the destination (ICMP 3/13,
-	// ICMPv6 1/1).
-	AdminProhibited
-)
+// Prohibited is Unreachable with the "administratively prohibited" code
+// (ICMP 3/13, ICMPv6 1/1): policy forbids the destination.
+func Prohibited(b []byte) []byte { return unreachable(b, 13, 1) }
 
-// Unreachable returns the destination unreachable error for packet b with
-// reason why, sent from b's destination to its source and quoting as much
-// of b as the minimum MTU allows. It returns nil for ICMP errors, neighbor
-// discovery, non-first fragments, non-unicast addresses and malformed
-// packets.
-func Unreachable(b []byte, why Unreach) []byte {
+func unreachable(b []byte, code4, code6 byte) []byte {
 	h, l4, ok := replyable(b)
 	if !ok {
 		return nil
 	}
 	if h.Src.Is4() {
 		msg := make([]byte, 8+min(len(b), l4.Off+8))
-		msg[0] = 3
-		if why == AdminProhibited {
-			msg[1] = 13
-		}
+		msg[0], msg[1] = 3, code4
 		copy(msg[8:], b)
 		binary.BigEndian.PutUint16(msg[2:], Checksum(msg, 0))
 		return IPv4Packet(h.Dst, h.Src, ProtoICMP, msg)
 	}
 	msg := make([]byte, 8+min(len(b), maxICMPv6Quote))
-	msg[0] = 1
-	if why == AdminProhibited {
-		msg[1] = 1
-	}
+	msg[0], msg[1] = 1, code6
 	copy(msg[8:], b)
 	binary.BigEndian.PutUint16(msg[2:], Checksum(msg, Pseudo6(h.Dst, h.Src, ProtoICMPv6, len(msg))))
 	return IPv6Packet(h.Dst, h.Src, ProtoICMPv6, msg)
@@ -168,7 +157,7 @@ func Reject(b []byte) []byte {
 	if l4 := ipTransport(b); l4.OK && l4.Proto == ProtoTCP {
 		return nil // a RST or a truncated segment: never answered
 	}
-	return Unreachable(b, AdminProhibited)
+	return Prohibited(b)
 }
 
 // TCP flags.
