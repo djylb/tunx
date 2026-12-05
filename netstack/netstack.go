@@ -35,7 +35,10 @@ var ErrInvalid = errors.New("netstack: invalid configuration")
 // and an outbound queue of 256 packets.
 type Config struct {
 	Clock timeshim.Clock
+	// OnTCP and OnUDP terminate injected flows to destinations that no
+	// listener holds; see New.
 	OnTCP func(flow Flow, conn net.Conn) bool
+	OnUDP func(flow Flow, conn net.Conn) bool
 	Addrs []netip.Prefix
 	MTU   int
 	// QueueSize sets the number of packets held for Read. A full queue drops
@@ -43,7 +46,7 @@ type Config struct {
 	QueueSize int
 }
 
-// Flow identifies the peer and local destination of an inbound connection.
+// Flow identifies the peer and local destination of an inbound flow.
 type Flow struct{ Src, Dst netip.AddrPort }
 
 // Stack is a userspace IP device. Write injects packets and Read retrieves
@@ -64,11 +67,19 @@ var _ tunx.Device = (*Stack)(nil)
 // Supported reports whether this build provides the userspace stack.
 func Supported() (ok bool, why string) { return true, "" }
 
-// New creates a stack without opening host interfaces or sockets. OnTCP, if
-// set, handles injected TCP connections that do not match a listener. The
-// callback runs after the handshake, possibly concurrently with other
-// callbacks. A true result transfers ownership of conn to the callback.
-// A false result resets the connection.
+// New creates a stack without opening host interfaces or sockets.
+//
+// OnTCP, if set, terminates injected TCP connections to any destination
+// that no listener holds. It runs after the handshake. OnUDP, if set,
+// terminates injected UDP flows the same way: conn is connected to the
+// flow's peer, sends from its destination, and receives the flow's first
+// datagram. The stack does not time UDP flows out; the callback closes conn
+// when the flow goes idle. Both callbacks run on their own goroutines,
+// possibly concurrently with each other. A true result transfers
+// ownership of conn to the callback; a false result resets a TCP
+// connection and closes a UDP flow. The stack terminates every flow
+// injected to it, so a caller that proxies only some flows injects only
+// their packets.
 func New(c Config) (*Stack, error) {
 	if c.MTU == 0 {
 		c.MTU = 1500
@@ -95,7 +106,7 @@ func New(c Config) (*Stack, error) {
 			TransportProtocols: []stack.TransportProtocolFactory{
 				tcp.NewProtocol, udp.NewProtocol, icmp.NewProtocol4, icmp.NewProtocol6,
 			},
-			HandleLocal: c.OnTCP == nil,
+			HandleLocal: c.OnTCP == nil && c.OnUDP == nil,
 		}),
 		mtu: c.MTU,
 	}
@@ -124,7 +135,7 @@ func (s *Stack) configure(c Config) error {
 		{Destination: header.IPv4EmptySubnet, NIC: nicID},
 		{Destination: header.IPv6EmptySubnet, NIC: nicID},
 	})
-	if c.OnTCP == nil {
+	if c.OnTCP == nil && c.OnUDP == nil {
 		return nil
 	}
 	if err := s.ip.SetPromiscuousMode(nicID, true); err != nil {
@@ -133,7 +144,12 @@ func (s *Stack) configure(c Config) error {
 	if err := s.ip.SetSpoofing(nicID, true); err != nil {
 		return fmt.Errorf("netstack: send from foreign destinations: %s", err)
 	}
-	s.forwardTCP(c.OnTCP)
+	if c.OnTCP != nil {
+		s.forwardTCP(c.OnTCP)
+	}
+	if c.OnUDP != nil {
+		s.forwardUDP(c.OnUDP)
+	}
 	return nil
 }
 

@@ -11,7 +11,9 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -126,13 +128,7 @@ func (s *Stack) forwardTCP(onTCP func(Flow, net.Conn) bool) {
 			req.Complete(false)
 			return
 		}
-		id := req.ID()
-		src, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
-		dst, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-		flow := Flow{
-			Src: netip.AddrPortFrom(src, id.RemotePort),
-			Dst: netip.AddrPortFrom(dst, id.LocalPort),
-		}
+		flow := flowOf(req.ID())
 		queue := new(waiter.Queue)
 		ep, err := req.CreateEndpoint(queue)
 		req.Complete(err != nil)
@@ -146,4 +142,31 @@ func (s *Stack) forwardTCP(onTCP func(Flow, net.Conn) bool) {
 		}
 	})
 	s.ip.SetTransportProtocolHandler(tcp.ProtocolNumber, forwarder.HandlePacket)
+}
+
+func (s *Stack) forwardUDP(onUDP func(Flow, net.Conn) bool) {
+	forwarder := udp.NewForwarder(s.ip, func(req *udp.ForwarderRequest) bool {
+		if s.isClosed() {
+			return false
+		}
+		queue := new(waiter.Queue)
+		ep, err := req.CreateEndpoint(queue)
+		if err != nil {
+			return false
+		}
+		flow, conn := flowOf(req.ID()), gonet.NewUDPConn(queue, ep)
+		go func() {
+			if s.isClosed() || !onUDP(flow, conn) {
+				_ = conn.Close()
+			}
+		}()
+		return true
+	})
+	s.ip.SetTransportProtocolHandler(udp.ProtocolNumber, forwarder.HandlePacket)
+}
+
+func flowOf(id stack.TransportEndpointID) Flow {
+	src, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
+	dst, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
+	return Flow{Src: netip.AddrPortFrom(src, id.RemotePort), Dst: netip.AddrPortFrom(dst, id.LocalPort)}
 }

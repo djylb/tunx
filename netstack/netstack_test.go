@@ -309,3 +309,52 @@ func TestCloseWithPendingTCP(t *testing.T) {
 		}
 	})
 }
+
+func TestForwardUDP(t *testing.T) {
+	for _, pair := range [][2]string{{"192.0.2.1/24", "198.51.100.9:53"}, {"2001:db8::1/64", "[2001:db8:1::9]:53"}} {
+		t.Run(pair[0], func(t *testing.T) {
+			src := netip.MustParsePrefix(pair[0])
+			// The requested destination is not assigned to the receiving stack.
+			dst := netip.MustParseAddrPort(pair[1])
+			seen := make(chan Flow, 1)
+			a := openStack(t, Config{Addrs: []netip.Prefix{src}})
+			b := openStack(t, Config{OnUDP: func(flow Flow, conn net.Conn) bool {
+				seen <- flow
+				go func() {
+					defer func() { _ = conn.Close() }()
+					var p [64]byte
+					n, err := conn.Read(p[:])
+					if err == nil {
+						_, _ = conn.Write(p[:n])
+					}
+				}()
+				return true
+			}})
+			connectStacks(t, a, b)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			client, err := a.DialContext(ctx, "udp", dst.String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = client.Close() }()
+			if _, err = client.Write([]byte("datagram")); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case flow := <-seen:
+				if flow.Dst != dst || flow.Src != netip.MustParseAddrPort(client.LocalAddr().String()) {
+					t.Fatalf("unexpected flow %v", flow)
+				}
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var p [64]byte
+			n, err := client.Read(p[:])
+			if err != nil || string(p[:n]) != "datagram" {
+				t.Fatalf("Read = %q, %v", p[:n], err)
+			}
+		})
+	}
+}
