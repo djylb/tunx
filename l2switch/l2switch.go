@@ -188,12 +188,82 @@ type counters struct {
 
 // macEntry is one learned access MAC, owned by an owner (not by one
 // channel) in that owner's group.
+//
+// Each entry is on two lists: the table's, ordered by seen (least recently
+// seen first), and its owner's, ordered by since and then MAC (the owner's
+// primary MAC first). Readers take their time before the lock, so an
+// entry is placed by walking back from the tail: usually zero or a few
+// steps.
 type macEntry struct {
+	mac   pkt.MAC
 	owner int64
 	group int64
 	since time.Time
 	seen  time.Time
 	port  tunx.Device // per-MAC attachers: the MAC's own port
+
+	prev, next   *macEntry // the table's list by seen
+	oprev, onext *macEntry // the owner's list by since
+}
+
+// macList is a list of entries linked through prev and next (owner false)
+// or oprev and onext (owner true).
+type macList struct {
+	head, tail *macEntry
+	n          int
+	owner      bool
+}
+
+func (l *macList) links(e *macEntry) (prev, next **macEntry) {
+	if l.owner {
+		return &e.oprev, &e.onext
+	}
+	return &e.prev, &e.next
+}
+
+// insertAfter links e after at; at nil: at the head.
+func (l *macList) insertAfter(at, e *macEntry) {
+	prev, next := l.links(e)
+	*prev = at
+	if at == nil {
+		*next = l.head
+		l.head = e
+	} else {
+		_, atNext := l.links(at)
+		*next = *atNext
+		*atNext = e
+	}
+	if *next == nil {
+		l.tail = e
+	} else {
+		nextPrev, _ := l.links(*next)
+		*nextPrev = e
+	}
+	l.n++
+}
+
+func (l *macList) remove(e *macEntry) {
+	prev, next := l.links(e)
+	if *prev == nil {
+		l.head = *next
+	} else {
+		_, p := l.links(*prev)
+		*p = *next
+	}
+	if *next == nil {
+		l.tail = *prev
+	} else {
+		n, _ := l.links(*next)
+		*n = *prev
+	}
+	*prev, *next = nil, nil
+	l.n--
+}
+
+// before is the owner order: older since first, the lower MAC among
+// equally old ones (the same answer for every port).
+func before(a, b *macEntry) bool {
+	return a.since.Before(b.since) || a.since.Equal(b.since) && bytes.Compare(a.mac[:], b.mac[:]) < 0
 }
 
 type hostService struct {
@@ -217,7 +287,8 @@ type Switch struct {
 	shared    tunx.Device
 	eps       map[int64]*Endpoint // live channel by owner
 	macs      map[pkt.MAC]*macEntry
-	nmacs     map[int64]int // entries per owner
+	lru       macList            // every entry, least recently seen first
+	owners    map[int64]*macList // each owner's entries, primary first
 	lan       map[pkt.MAC]time.Time
 	warned    time.Time
 	// warnHolder, warnPending and boundPending carry log records out of
@@ -231,7 +302,7 @@ type Switch struct {
 
 // New returns a switch over c.Attacher; Start opens its LAN side.
 func New(c Config) *Switch {
-	return &Switch{c: c, clock: timeshim.Or(c.Clock), eps: map[int64]*Endpoint{}, macs: map[pkt.MAC]*macEntry{}, nmacs: map[int64]int{}, lan: map[pkt.MAC]time.Time{}}
+	return &Switch{c: c, clock: timeshim.Or(c.Clock), eps: map[int64]*Endpoint{}, macs: map[pkt.MAC]*macEntry{}, owners: map[int64]*macList{}, lan: map[pkt.MAC]time.Time{}}
 }
 
 func (s *Switch) log() *slog.Logger {
@@ -330,7 +401,8 @@ func (s *Switch) close() {
 		}
 	}
 	clear(s.macs)
-	clear(s.nmacs)
+	clear(s.owners)
+	s.lru = macList{}
 	if s.shared != nil {
 		devs = append(devs, s.shared)
 		s.shared = nil
@@ -695,7 +767,12 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 	}
 	e := s.macs[src]
 	if e != nil && e.owner == ep.Owner {
-		e.seen, e.group = now, ep.Group
+		e.group = ep.Group
+		if now.After(e.seen) {
+			e.seen = now
+			s.lru.remove(e)
+			s.insertSeenLocked(e)
+		}
 		if e.port != nil {
 			return e.port, true, false
 		}
@@ -715,7 +792,7 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 	if e != nil {
 		s.discardLocked(src)
 	}
-	if lim := s.limit(ep.MaxMACs); lim > 0 && s.nmacs[ep.Owner] >= lim {
+	if lim := s.limit(ep.MaxMACs); lim > 0 && s.ownedLocked(ep.Owner) >= lim {
 		s.n.macLimit.Add(1)
 		return nil, true, false
 	}
@@ -736,8 +813,36 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 
 // bindMAC records newly admitted ownership under the switch lock.
 func (s *Switch) bindMAC(ep *Endpoint, src pkt.MAC, now time.Time, dev tunx.Device) {
-	s.macs[src] = &macEntry{owner: ep.Owner, group: ep.Group, since: now, seen: now, port: dev}
-	s.nmacs[ep.Owner]++
+	e := &macEntry{mac: src, owner: ep.Owner, group: ep.Group, since: now, seen: now, port: dev}
+	s.macs[src] = e
+	s.insertSeenLocked(e)
+	l := s.owners[ep.Owner]
+	if l == nil {
+		l = &macList{owner: true}
+		s.owners[ep.Owner] = l
+	}
+	at := l.tail
+	for at != nil && before(e, at) {
+		at = at.oprev
+	}
+	l.insertAfter(at, e)
+}
+
+// insertSeenLocked links e into the table list by seen.
+func (s *Switch) insertSeenLocked(e *macEntry) {
+	at := s.lru.tail
+	for at != nil && e.seen.Before(at.seen) {
+		at = at.prev
+	}
+	s.lru.insertAfter(at, e)
+}
+
+// ownedLocked is the number of owner's entries.
+func (s *Switch) ownedLocked(owner int64) int {
+	if l := s.owners[owner]; l != nil {
+		return l.n
+	}
+	return 0
 }
 
 // logBound logs a new binding; called without the lock.
@@ -749,17 +854,11 @@ func (s *Switch) logBound(ep *Endpoint, src pkt.MAC) {
 
 // evictLocked removes the entry idle longest if it is idle ≥ EvictIdle.
 func (s *Switch) evictLocked(now time.Time) bool {
-	var oldest pkt.MAC
-	var at time.Time
-	for m, e := range s.macs {
-		if at.IsZero() || e.seen.Before(at) {
-			oldest, at = m, e.seen
-		}
-	}
-	if at.IsZero() || now.Sub(at) < EvictIdle {
+	e := s.lru.head
+	if e == nil || now.Sub(e.seen) < EvictIdle {
 		return false
 	}
-	s.discardLocked(oldest)
+	s.discardLocked(e.mac)
 	return true
 }
 
@@ -770,8 +869,10 @@ func (s *Switch) removeLocked(m pkt.MAC) tunx.Device {
 		return nil
 	}
 	delete(s.macs, m)
-	if s.nmacs[e.owner]--; s.nmacs[e.owner] <= 0 {
-		delete(s.nmacs, e.owner)
+	s.lru.remove(e)
+	l := s.owners[e.owner]
+	if l.remove(e); l.n == 0 {
+		delete(s.owners, e.owner)
 	}
 	return e.port
 }
@@ -800,11 +901,9 @@ func (s *Switch) Sweep() {
 	now := s.clock.Now()
 	s.mu.Lock()
 	var devs []tunx.Device
-	for m, e := range s.macs {
-		if now.Sub(e.seen) >= MACAge {
-			if d := s.removeLocked(m); d != nil {
-				devs = append(devs, d)
-			}
+	for e := s.lru.head; e != nil && now.Sub(e.seen) >= MACAge; e = s.lru.head {
+		if d := s.removeLocked(e.mac); d != nil {
+			devs = append(devs, d)
 		}
 	}
 	for m, t := range s.lan {
@@ -924,7 +1023,7 @@ func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
 	case pkt.IsGroup(f.Dst):
 		// Every MAC port gets its copy: deliver it once per channel, on
 		// the owner's oldest port.
-		if e := s.macs[*pm]; e != nil && s.primaryLocked(e.owner) == *pm {
+		if e := s.macs[*pm]; e != nil && s.owners[e.owner].head == e {
 			if ep := s.eps[e.owner]; ep != nil {
 				targets = append(targets, ep)
 			}
@@ -954,17 +1053,4 @@ func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
 	for _, ep := range targets {
 		s.sendLimited(ep, now, ctrl, b, f)
 	}
-}
-
-// primaryLocked is the owner's oldest MAC (the lowest of equally old ones:
-// the same answer for every port).
-func (s *Switch) primaryLocked(owner int64) pkt.MAC {
-	var p pkt.MAC
-	var at time.Time
-	for m, e := range s.macs {
-		if e.owner == owner && (at.IsZero() || e.since.Before(at) || e.since.Equal(at) && bytes.Compare(m[:], p[:]) < 0) {
-			p, at = m, e.since
-		}
-	}
-	return p
 }

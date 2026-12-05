@@ -855,3 +855,66 @@ func testStartFailure(t *testing.T) {
 		t.Fatalf("Attach after failed Start = %v, attacher closed %t", err, at.closed.Load())
 	}
 }
+
+// The table and owner lists keep the orders a full scan would find: the
+// least recently seen entry first, each owner's oldest (lowest MAC among
+// equally old) first.
+func TestEntryOrder(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1_700_000_000, 0))
+	s := New(Config{Attacher: &attacher{shared: true}, MaxMACs: -1, Clock: clk})
+	s.shared, _ = s.c.Attacher.Open(nil)
+	for o := int64(1); o <= 3; o++ {
+		s.eps[o] = &Endpoint{Owner: o, Conn: discard{}}
+	}
+	check := func(step int) {
+		var oldest *macEntry
+		primary := map[int64]*macEntry{}
+		n := 0
+		for _, e := range s.macs {
+			if oldest == nil || e.seen.Before(oldest.seen) {
+				oldest = e
+			}
+			if p := primary[e.owner]; p == nil || before(e, p) {
+				primary[e.owner] = e
+			}
+		}
+		if oldest != nil && !s.lru.head.seen.Equal(oldest.seen) || s.lru.n != len(s.macs) {
+			t.Fatalf("step %d: table list out of order", step)
+		}
+		for e := s.lru.head; e != nil && e.next != nil; e = e.next {
+			if e.next.seen.Before(e.seen) {
+				t.Fatalf("step %d: table list out of order", step)
+			}
+		}
+		for o, p := range primary {
+			l := s.owners[o]
+			n += l.n
+			if l.head != p {
+				t.Fatalf("step %d: owner %d primary %v, want %v", step, o, l.head.mac, p.mac)
+			}
+		}
+		if n != len(s.macs) || len(s.owners) != len(primary) {
+			t.Fatalf("step %d: owner lists hold %d of %d", step, n, len(s.macs))
+		}
+	}
+	// A fixed pseudo-random sequence: learn, refresh, remove, tick.
+	x := uint32(1)
+	for step := range 2000 {
+		x ^= x << 13
+		x ^= x >> 17
+		x ^= x << 5
+		m := pkt.MAC{0xfe, 0, 0, 0, byte(x >> 8 % 4), byte(x >> 16 % 16)}
+		switch x % 4 {
+		case 0, 1:
+			// Readers take the time before the lock: arrive late.
+			s.learn(s.eps[int64(x>>4%3+1)], m, clk.Now().Add(-time.Duration(x>>24%3)*time.Second))
+		case 2:
+			s.mu.Lock()
+			s.removeLocked(m)
+			s.mu.Unlock()
+		default:
+			clk.Advance(time.Duration(x>>20%3) * time.Second)
+		}
+		check(step)
+	}
+}
