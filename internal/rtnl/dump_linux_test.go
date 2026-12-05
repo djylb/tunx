@@ -47,3 +47,43 @@ func TestRouteDumpsAgree(t *testing.T) {
 		}
 	}
 }
+
+// TestDumpRequestLayout checks each dump request against the header the
+// kernel parses for it: nlmsghdr, then exactly the type's fixed header with
+// no trailing bytes that would be read as attributes.
+func TestDumpRequestLayout(t *testing.T) {
+	for _, c := range []struct {
+		get  uint16
+		body int // sizeof the kernel's fixed header (nlmsg_parse hdrlen)
+	}{
+		{unix.RTM_GETLINK, 16},  // struct ifinfomsg
+		{unix.RTM_GETADDR, 8},   // struct ifaddrmsg
+		{unix.RTM_GETROUTE, 12}, // struct rtmsg
+		{unix.RTM_GETRULE, 12},  // struct fib_rule_hdr
+		{unix.RTM_GETNEIGH, 12}, // struct ndmsg
+	} {
+		msg := dumpRequest(c.get, unix.AF_INET6, 7)
+		if want := unix.SizeofNlMsghdr + c.body; len(msg) != want {
+			t.Fatalf("type %d: length %d, want %d", c.get, len(msg), want)
+		}
+		if got := ne.Uint32(msg[0:4]); int(got) != len(msg) {
+			t.Fatalf("type %d: nlmsg_len %d, want %d", c.get, got, len(msg))
+		}
+		if ne.Uint16(msg[4:6]) != c.get || ne.Uint16(msg[6:8]) != unix.NLM_F_REQUEST|unix.NLM_F_DUMP || ne.Uint32(msg[8:12]) != 7 {
+			t.Fatalf("type %d: header % x", c.get, msg[:16])
+		}
+		if msg[16] != unix.AF_INET6 {
+			t.Fatalf("type %d: family byte %d", c.get, msg[16])
+		}
+		// nlmsg_attrlen: payload after the fixed header, which the kernel
+		// parses as attributes; it must be empty.
+		if rest := len(msg) - unix.SizeofNlMsghdr - (c.body+3)&^3; rest != 0 {
+			t.Fatalf("type %d: %d bytes of attribute space", c.get, rest)
+		}
+		for _, b := range msg[17:] {
+			if b != 0 {
+				t.Fatalf("type %d: non-zero padding % x", c.get, msg)
+			}
+		}
+	}
+}

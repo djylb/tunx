@@ -8,19 +8,36 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// dumpHdr is the request body of a dump: struct fib_rule_hdr and struct
-// rtmsg are both 12 bytes, the family first.
-const dumpHdr = 12
+// dumpBodyLen is the fixed header the kernel parses after nlmsghdr in a
+// dump request of type get. Any bytes beyond it are read as attributes, and
+// zero padding there makes the kernel log "bytes leftover after parsing
+// attributes". RTM_GETLINK takes struct ifinfomsg and RTM_GETADDR struct
+// ifaddrmsg; rtmsg, ndmsg and fib_rule_hdr are all 12 bytes.
+func dumpBodyLen(get uint16) int {
+	switch get {
+	case unix.RTM_GETLINK:
+		return unix.SizeofIfInfomsg
+	case unix.RTM_GETADDR:
+		return unix.SizeofIfAddrmsg
+	}
+	return unix.SizeofRtMsg
+}
 
-// walkDump reads all messages of type want from a dump of get.
-// The message body is borrowed until visit returns.
-func walkDump(fd int, get, want uint16, fam uint8, seq uint32, visit func([]byte)) error {
-	msg := make([]byte, unix.SizeofNlMsghdr+dumpHdr)
+// dumpRequest builds the dump request of type get for family fam.
+func dumpRequest(get uint16, fam uint8, seq uint32) []byte {
+	msg := make([]byte, unix.SizeofNlMsghdr+dumpBodyLen(get))
 	msg[unix.SizeofNlMsghdr] = fam
 	ne.PutUint32(msg[0:4], uint32(len(msg)))
 	ne.PutUint16(msg[4:6], get)
 	ne.PutUint16(msg[6:8], unix.NLM_F_REQUEST|unix.NLM_F_DUMP)
 	ne.PutUint32(msg[8:12], seq)
+	return msg
+}
+
+// walkDump reads all messages of type want from a dump of get.
+// The message body is borrowed until visit returns.
+func walkDump(fd int, get, want uint16, fam uint8, seq uint32, visit func([]byte)) error {
+	msg := dumpRequest(get, fam, seq)
 	if err := unix.Sendto(fd, msg, 0, &unix.SockaddrNetlink{Family: unix.AF_NETLINK}); err != nil {
 		return err
 	}
@@ -61,7 +78,7 @@ func walkDump(fd int, get, want uint16, fam uint8, seq uint32, visit func([]byte
 				}
 				return nil
 			case want:
-				if len(nm.Data) >= dumpHdr {
+				if len(nm.Data) >= dumpBodyLen(get) {
 					visit(nm.Data)
 				}
 			}
