@@ -66,6 +66,14 @@ type Policy interface {
 // View is one consistent address view of a Policy. proto is the IP
 // protocol number (0 for neighbor messages); port is 0 unless proto is
 // TCP or UDP.
+//
+// A frame passes when, for its source and destination: multicast
+// addresses, and unspecified or link-local ones in link control frames,
+// are not BlocksControl; other addresses are Allows. Neighbor messages
+// (ARP, NDP) also need their sender and target not BlocksControl. Frames
+// from a verified host service (see Config.Attacher) are exempt for the
+// service's own address unless it Denies it, and a channel's request to
+// such a service is exempt for the service address unless it Denies it.
 type View interface {
 	// Allows reports whether ordinary traffic may reach or come from a.
 	Allows(a netip.Addr, port uint16, proto uint8) bool
@@ -113,7 +121,7 @@ type StatsSource interface {
 }
 
 // Endpoint is one owner's live channel at a Switch. Set the exported fields
-// before Attach and do not change them after.
+// before Attach and do not change them after; attach an Endpoint once.
 type Endpoint struct {
 	// Owner owns the endpoint's learned MACs; positive. A newer endpoint
 	// of the same owner replaces this one and takes over its MACs.
@@ -122,7 +130,8 @@ type Endpoint struct {
 	// frames between each other.
 	Group    int64
 	Peer     bool
-	replaced atomic.Bool
+	replaced atomic.Bool // set when a newer endpoint took over
+
 	// MaxMACs is the owner's own MAC cap; 0 or negative: none.
 	MaxMACs int
 	// Conn carries one frame per Read and Write. A Write refused above
@@ -154,21 +163,21 @@ func (ep *Endpoint) payload() int {
 
 // Stats is a Switch's state and frame counts.
 type Stats struct {
-	Channels int    // live channels
-	MACs     int    // learned access MACs
-	Frames   uint64 // forwarded
-	Guarded  uint64 // dropped by the guard or the policy
-	Loop     uint64 // a MAC seen on the other side
-	Conflict uint64 // a MAC held by another owner
-	MACLimit uint64 // per-channel or total MAC cap reached
-	Bcast    uint64 // over the broadcast and multicast limits
-	Unknown  uint64 // unicast to no channel (never flooded)
-	TooBig   uint64 // above the channel's MTU
-	Filtered uint64 // link-local groups, group sources, runts
-	Dropped  uint64 // refused above the path's payload (tunx.ErrTooBig)
-	Errors   uint64 // port or channel write errors
-	Replaced uint64 // channels taken over by a newer one
-	Clamped  uint64 // TCP SYNs whose MSS was lowered
+	Channels   int    // live channels
+	MACs       int    // learned access MACs
+	Frames     uint64 // forwarded
+	Guarded    uint64 // dropped by the guard or the policy
+	Loop       uint64 // a MAC seen on the other side
+	Conflict   uint64 // a MAC held by another owner
+	MACLimit   uint64 // per-channel or total MAC cap reached
+	Bcast      uint64 // over the broadcast and multicast limits
+	Unknown    uint64 // unicast to no channel (never flooded)
+	TooBig     uint64 // above the channel's MTU
+	Filtered   uint64 // link-local groups, group sources, runts
+	PathTooBig uint64 // channel writes refused with tunx.ErrTooBig
+	Errors     uint64 // port or channel write errors
+	Replaced   uint64 // channels taken over by a newer one
+	Clamped    uint64 // TCP SYNs whose MSS was lowered
 	// Sends sums the live channels' StatsSource counts.
 	Sends SendStats
 }
@@ -211,8 +220,13 @@ type Switch struct {
 	nmacs     map[int64]int // entries per owner
 	lan       map[pkt.MAC]time.Time
 	warned    time.Time
-	closing   bool
-	trash     []tunx.Device // removed ports, closed by unlock
+	// warnHolder, warnPending and boundPending carry log records out of
+	// learnLocked; learn writes them after unlocking.
+	warnHolder   int64
+	warnPending  bool
+	boundPending bool
+	closing      bool
+	trash        []tunx.Device // removed ports, closed by unlock
 }
 
 // New returns a switch over c.Attacher; Start opens its LAN side.
@@ -237,13 +251,14 @@ func (s *Switch) Start(sc *lifecycle.Scope) error {
 	if s.c.Attacher.Shared() {
 		dev, err := s.c.Attacher.Open(nil)
 		if err != nil {
+			s.close()
 			return err
 		}
 		s.mu.Lock()
 		s.shared = dev
 		s.mu.Unlock()
 		if err := sc.Go("l2switch.lan", func(context.Context) error { s.readLAN(dev, nil, nil); return nil }); err != nil {
-			_ = dev.Close()
+			s.close()
 			return err
 		}
 	}
@@ -252,7 +267,7 @@ func (s *Switch) Start(sc *lifecycle.Scope) error {
 			s.log().Warn("l2switch: local LAN services unavailable", "err", err)
 		}
 	}
-	return sc.Go("l2switch.sweep", func(ctx context.Context) error {
+	err := sc.Go("l2switch.sweep", func(ctx context.Context) error {
 		t := timeshim.NewTimer(s.clock, sweepTick)
 		defer t.Stop()
 		for {
@@ -266,6 +281,10 @@ func (s *Switch) Start(sc *lifecycle.Scope) error {
 			}
 		}
 	})
+	if err != nil {
+		s.close()
+	}
+	return err
 }
 
 // Host output has its own reader. A bridge TAP sees local and external
@@ -293,10 +312,17 @@ func (s *Switch) startHostOutput(sc *lifecycle.Scope, attacher tunx.HostOutputAt
 	return err
 }
 
-// close releases the ports and the attachment.
+// close releases the ports and the attachment after a running Sweep has
+// closed its ports.
 func (s *Switch) close() {
 	s.mu.Lock()
 	s.closing = true
+	sweep := s.sweepDone
+	s.mu.Unlock()
+	if sweep != nil {
+		<-sweep
+	}
+	s.mu.Lock()
 	var devs []tunx.Device
 	for _, e := range s.macs {
 		if e.port != nil {
@@ -324,8 +350,10 @@ func (s *Switch) Attach(ep *Endpoint) (release func(), err error) {
 	if ep.Owner <= 0 || ep.Conn == nil {
 		return nil, ErrInvalidEndpoint
 	}
+	ep.mu.Lock()
 	ep.in = pkt.NewBcastLimit(s.c.BcastPPS, s.c.BcastRate)
 	ep.out = pkt.NewBcastLimit(s.c.BcastPPS, s.c.BcastRate)
+	ep.mu.Unlock()
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
@@ -348,8 +376,10 @@ func (s *Switch) Attach(ep *Endpoint) (release func(), err error) {
 	}), nil
 }
 
-// Serve carries ep's channel into the LAN until its Conn fails: nil, or
-// ErrReplaced when a newer channel of the owner took over.
+// Serve carries ep's channel into the LAN until a Read of its Conn fails:
+// ErrReplaced when a newer channel of the owner took over, otherwise nil
+// (the channel ended; the read error is not reported). The switch closes
+// ep.Conn only when replacing it; the caller closes it otherwise.
 func (s *Switch) Serve(ep *Endpoint) error {
 	buf := make([]byte, bufSize)
 	for {
@@ -383,7 +413,7 @@ func (s *Switch) Stats() Stats {
 	st.Frames, st.Guarded, st.Loop = s.n.frames.Load(), s.n.guarded.Load(), s.n.loop.Load()
 	st.Conflict, st.MACLimit, st.Bcast = s.n.conflict.Load(), s.n.macLimit.Load(), s.n.bcast.Load()
 	st.Unknown, st.TooBig, st.Filtered = s.n.unknown.Load(), s.n.tooBig.Load(), s.n.filtered.Load()
-	st.Dropped, st.Errors, st.Replaced, st.Clamped = s.n.dropped.Load(), s.n.errors.Load(), s.n.replaced.Load(), s.n.clamped.Load()
+	st.PathTooBig, st.Errors, st.Replaced, st.Clamped = s.n.dropped.Load(), s.n.errors.Load(), s.n.replaced.Load(), s.n.clamped.Load()
 	return st
 }
 
@@ -605,7 +635,15 @@ func (s *Switch) peers(ep *Endpoint) []*Endpoint {
 func (s *Switch) learn(ep *Endpoint, src pkt.MAC, now time.Time) tunx.Device {
 	s.mu.Lock()
 	port, done, need := s.learnLocked(ep, src, now)
+	holder, warn, bound := s.warnHolder, s.warnPending, s.boundPending
+	s.warnPending, s.boundPending = false, false
 	s.unlock()
+	if warn {
+		s.log().Warn("l2switch: a MAC held by another owner", "mac", net.HardwareAddr(src[:]).String(), "owner", ep.Owner, "holder", holder)
+	}
+	if bound {
+		s.logBound(ep, src)
+	}
 	if done || !need {
 		return port
 	}
@@ -617,17 +655,27 @@ func (s *Switch) learn(ep *Endpoint, src pkt.MAC, now time.Time) tunx.Device {
 		return nil
 	}
 	s.mu.Lock()
-	if s.closing || s.eps[ep.Owner] != ep || s.macs[src] != nil || s.c.MACsTotal > 0 && len(s.macs) >= s.c.MACsTotal {
-		// Taken meanwhile (only this channel's reader learns for its
-		// owner, so another owner): drop.
+	var drop *atomic.Uint64
+	switch {
+	case s.closing || s.eps[ep.Owner] != ep:
+		drop = new(atomic.Uint64) // ended or replaced meanwhile: not counted
+	case s.macs[src] != nil:
+		// Only this channel's reader learns for its owner: another owner
+		// took the MAC meanwhile.
+		drop = &s.n.conflict
+	case s.c.MACsTotal > 0 && len(s.macs) >= s.c.MACsTotal:
+		drop = &s.n.macLimit
+	}
+	if drop != nil {
 		s.mu.Unlock()
 		_ = dev.Close()
-		s.n.conflict.Add(1)
+		drop.Add(1)
 		return nil
 	}
 	s.bindMAC(ep, src, now, dev)
 	sc := s.sc
 	s.mu.Unlock()
+	s.logBound(ep, src)
 	pm := src
 	if sc == nil || sc.Go("l2switch.port", func(context.Context) error { s.readLAN(dev, &pm, nil); return nil }) != nil {
 		s.mu.Lock()
@@ -647,7 +695,7 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 	}
 	e := s.macs[src]
 	if e != nil && e.owner == ep.Owner {
-		e.seen = now
+		e.seen, e.group = now, ep.Group
 		if e.port != nil {
 			return e.port, true, false
 		}
@@ -656,8 +704,7 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 	if e != nil && now.Sub(e.seen) < MACAge {
 		s.n.conflict.Add(1)
 		if now.Sub(s.warned) >= 10*time.Second {
-			s.warned = now
-			s.log().Warn("l2switch: a MAC held by another owner", "mac", net.HardwareAddr(src[:]).String(), "owner", ep.Owner, "holder", e.owner)
+			s.warned, s.warnPending, s.warnHolder = now, true, e.owner
 		}
 		return nil, true, false
 	}
@@ -683,6 +730,7 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 		return nil, true, false
 	}
 	s.bindMAC(ep, src, now, nil)
+	s.boundPending = true
 	return s.shared, true, false
 }
 
@@ -690,6 +738,10 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 func (s *Switch) bindMAC(ep *Endpoint, src pkt.MAC, now time.Time, dev tunx.Device) {
 	s.macs[src] = &macEntry{owner: ep.Owner, group: ep.Group, since: now, seen: now, port: dev}
 	s.nmacs[ep.Owner]++
+}
+
+// logBound logs a new binding; called without the lock.
+func (s *Switch) logBound(ep *Endpoint, src pkt.MAC) {
 	if s.c.Log != nil {
 		s.c.Log.Info("l2switch: MAC bound", "owner", ep.Owner, "group", ep.Group, "mac", net.HardwareAddr(src[:]).String())
 	}

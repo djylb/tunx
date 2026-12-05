@@ -501,7 +501,7 @@ func TestTooBig(t *testing.T) {
 	_, _ = far.Write(pkt.EthFrame(pkt.BroadcastMAC, macA, 0x88b5, make([]byte, 1501)))
 	_, _ = lan.Write(pkt.EthFrame(macA, macLAN, 0x88b5, make([]byte, 1200)))
 	_, _ = lan.Write(pkt.EthFrame(macA, macLAN, 0x88b5, make([]byte, 1600)))
-	waitFor(t, func() bool { st := r.sw.Stats(); return st.TooBig == 2 && st.Dropped == 1 })
+	waitFor(t, func() bool { st := r.sw.Stats(); return st.TooBig == 2 && st.PathTooBig == 1 })
 	if st := r.sw.Stats(); st.Sends != (SendStats{Sent: 3, TooBig: 1}) {
 		t.Fatalf("sends %+v", st.Sends)
 	}
@@ -806,5 +806,29 @@ func BenchmarkFromLAN(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
 		sw.fromLAN(frame, nil, nil)
+	}
+}
+
+type failAttacher struct {
+	discardAttacher
+	closed atomic.Bool
+}
+
+func (*failAttacher) Open(net.HardwareAddr) (tunx.Device, error) { return nil, errors.New("no port") }
+func (a *failAttacher) Close() error                             { a.closed.Store(true); return nil }
+
+// A failed Start releases the attacher and refuses channels.
+func TestStartFailure(t *testing.T) {
+	sc := lifecycle.New(context.Background(), lifecycle.Isolate(func(error) {}))
+	defer func() { sc.Close(nil); <-sc.Finished() }()
+	at := &failAttacher{}
+	sw := New(Config{Attacher: at})
+	if err := sw.Start(sc); err == nil {
+		t.Fatal("Start succeeded without a port")
+	}
+	near, far := dgramPair()
+	defer func() { _ = near.Close(); _ = far.Close() }()
+	if _, err := sw.Attach(&Endpoint{Owner: 1, Conn: near}); !errors.Is(err, net.ErrClosed) || !at.closed.Load() {
+		t.Fatalf("Attach after failed Start = %v, attacher closed %t", err, at.closed.Load())
 	}
 }
