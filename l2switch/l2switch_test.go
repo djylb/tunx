@@ -80,12 +80,17 @@ func (*dgram) SetDeadline(time.Time) error      { return nil }
 func (*dgram) SetReadDeadline(time.Time) error  { return nil }
 func (*dgram) SetWriteDeadline(time.Time) error { return nil }
 
+// The tests run in synctest bubbles: synctest.Wait returns once every
+// goroutine of the switch is durably blocked, so whatever a frame causes
+// has happened and an empty channel means nothing will arrive.
+
 func (d *dgram) next(t *testing.T) []byte {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case p := <-d.in:
 		return p
-	case <-time.After(2 * time.Second):
+	default:
 		t.Fatal("nothing arrived")
 		return nil
 	}
@@ -93,20 +98,19 @@ func (d *dgram) next(t *testing.T) []byte {
 
 func (d *dgram) none(t *testing.T) {
 	t.Helper()
+	synctest.Wait()
 	select {
 	case p := <-d.in:
 		t.Fatalf("unexpected %x", p[:min(len(p), 20)])
-	case <-time.After(50 * time.Millisecond):
+	default:
 	}
 }
 
-func waitFor(t *testing.T, ok func() bool) {
+func settled(t *testing.T, ok func() bool) {
 	t.Helper()
-	for end := time.Now().Add(2 * time.Second); !ok(); {
-		if time.Now().After(end) {
-			t.Fatal("condition not reached")
-		}
-		time.Sleep(time.Millisecond)
+	synctest.Wait()
+	if !ok() {
+		t.Fatal("condition not reached")
 	}
 }
 
@@ -266,7 +270,9 @@ func uni(dst, src pkt.MAC) []byte {
 
 // Isolation by default, LAN delivery by MAC, unknown unicast to nobody;
 // with Peer, channels of one group switch between each other.
-func TestIsolationAndPeer(t *testing.T) {
+func TestIsolationAndPeer(t *testing.T) { synctest.Test(t, testIsolationAndPeer) }
+
+func testIsolationAndPeer(t *testing.T) {
 	for _, peer := range []bool{false, true} {
 		r := newRig(t, Config{MaxMACs: -1}, true)
 		a, _ := r.channel(1, 5, peer, 0)
@@ -321,14 +327,16 @@ func TestIsolationAndPeer(t *testing.T) {
 // Per-channel cap = min(owner, local), local 0 = 1, negative unlimited;
 // full: new MACs dropped, old kept; the total evicts the oldest entry idle
 // ≥ EvictIdle.
-func TestMACLimits(t *testing.T) {
+func TestMACLimits(t *testing.T) { synctest.Test(t, testMACLimits) }
+
+func testMACLimits(t *testing.T) {
 	try := func(local, owner, n int) uint64 {
 		r := newRig(t, Config{MaxMACs: local}, true)
 		a, _ := r.channel(1, 5, false, owner)
 		for i := range n {
 			_, _ = a.Write(bcast(pkt.MAC{0xfe, 1, 0, 0, 0, byte(i)}))
 		}
-		waitFor(t, func() bool { st := r.sw.Stats(); return st.MACs+int(st.MACLimit) == n })
+		settled(t, func() bool { st := r.sw.Stats(); return st.MACs+int(st.MACLimit) == n })
 		return r.sw.Stats().MACLimit
 	}
 	for _, c := range []struct{ local, owner, n, want int }{{0, 0, 3, 2}, {3, 2, 3, 1}, {-1, 0, 5, 0}, {-1, 4, 5, 1}} {
@@ -340,18 +348,20 @@ func TestMACLimits(t *testing.T) {
 	a, _ := r.channel(1, 5, false, 0)
 	_, _ = a.Write(bcast(macA))
 	_, _ = a.Write(bcast(macB))
-	waitFor(t, func() bool { return r.sw.Stats().MACs == 2 })
+	settled(t, func() bool { return r.sw.Stats().MACs == 2 })
 	_, _ = a.Write(bcast(macC))
-	waitFor(t, func() bool { return r.sw.Stats().MACLimit == 1 })
+	settled(t, func() bool { return r.sw.Stats().MACLimit == 1 })
 	r.clk.Advance(EvictIdle + time.Second)
 	_, _ = a.Write(bcast(macC))
-	waitFor(t, func() bool { st := r.sw.Stats(); return st.MACs == 2 && st.MACLimit == 1 })
+	settled(t, func() bool { st := r.sw.Stats(); return st.MACs == 2 && st.MACLimit == 1 })
 }
 
 // Entries belong to the owner: its new channel takes them over at once
 // (the old one ends ErrReplaced); another owner waits for aging, counted;
 // a MAC seen on the LAN cannot appear from a channel.
-func TestTakeover(t *testing.T) {
+func TestTakeover(t *testing.T) { synctest.Test(t, testTakeover) }
+
+func testTakeover(t *testing.T) {
 	r := newRig(t, Config{MaxMACs: 2}, true)
 	lan := r.at.port(macLAN).lan
 	a1, done1 := r.channel(1, 5, false, 0)
@@ -375,7 +385,7 @@ func TestTakeover(t *testing.T) {
 	a2.next(t)
 	o.next(t)
 	_, _ = o.Write(bcast(macC))
-	waitFor(t, func() bool { return r.sw.Stats().Loop == 1 })
+	settled(t, func() bool { return r.sw.Stats().Loop == 1 })
 	r.clk.Advance(MACAge)
 	r.sw.Sweep()
 	_, _ = o.Write(bcast(macA))
@@ -385,7 +395,9 @@ func TestTakeover(t *testing.T) {
 	a2.none(t)
 }
 
-func TestAttachValidates(t *testing.T) {
+func TestAttachValidates(t *testing.T) { synctest.Test(t, testAttachValidates) }
+
+func testAttachValidates(t *testing.T) {
 	r := newRig(t, Config{}, true)
 	near, far := net.Pipe()
 	defer func() { _ = near.Close(); _ = far.Close() }()
@@ -399,15 +411,17 @@ func TestAttachValidates(t *testing.T) {
 // Per-MAC attachers: a port per access MAC, created on learning and
 // removed on aging; frames leave on the source MAC's port; a broadcast
 // every port receives reaches the channel once.
-func TestPerMAC(t *testing.T) {
+func TestPerMAC(t *testing.T) { synctest.Test(t, testPerMAC) }
+
+func testPerMAC(t *testing.T) {
 	r := newRig(t, Config{MaxMACs: 2}, false)
 	a, _ := r.channel(1, 5, false, 0)
 	_, _ = a.Write(bcast(macA))
-	waitFor(t, func() bool { return r.at.port(macA) != nil })
+	settled(t, func() bool { return r.at.port(macA) != nil })
 	pa := r.at.port(macA)
 	pa.lan.next(t)
 	_, _ = a.Write(bcast(macB))
-	waitFor(t, func() bool { return r.at.port(macB) != nil })
+	settled(t, func() bool { return r.at.port(macB) != nil })
 	pb := r.at.port(macB)
 	pb.lan.next(t)
 	_, _ = pa.lan.Write(bcast(macLAN))
@@ -426,11 +440,13 @@ func TestPerMAC(t *testing.T) {
 // Sweep is a barrier: when it returns, every entry aged out so far has its
 // port closed, even when the periodic sweep removed them first and is still
 // closing.
-func TestSweepBarrier(t *testing.T) {
+func TestSweepBarrier(t *testing.T) { synctest.Test(t, testSweepBarrier) }
+
+func testSweepBarrier(t *testing.T) {
 	r := newRig(t, Config{MaxMACs: 2}, false)
 	a, _ := r.channel(1, 5, false, 0)
 	_, _ = a.Write(bcast(macA))
-	waitFor(t, func() bool { return r.at.port(macA) != nil })
+	settled(t, func() bool { return r.at.port(macA) != nil })
 	pa := r.at.port(macA)
 	pa.lan.next(t)
 	g := &closeGate{entered: make(chan struct{}), release: make(chan struct{})}
@@ -438,19 +454,18 @@ func TestSweepBarrier(t *testing.T) {
 	var once sync.Once
 	releaseGate := func() { once.Do(func() { close(g.release) }) }
 	t.Cleanup(releaseGate)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if err := r.clk.WaitDeadline(ctx, r.clk.Now().Add(sweepTick)); err != nil {
+	if err := r.clk.WaitDeadline(t.Context(), r.clk.Now().Add(sweepTick)); err != nil {
 		t.Fatal(err)
 	}
 	r.clk.Advance(MACAge) // the periodic sweep ages the entry out and blocks in Close
 	<-g.entered
 	done := make(chan struct{})
 	go func() { r.sw.Sweep(); close(done) }()
+	synctest.Wait()
 	select {
 	case <-done:
 		t.Fatal("Sweep returned while an aged-out port was still closing")
-	case <-time.After(100 * time.Millisecond):
+	default:
 	}
 	releaseGate()
 	<-done
@@ -460,7 +475,9 @@ func TestSweepBarrier(t *testing.T) {
 }
 
 // Broadcast limits per channel and direction, control and other classes apart.
-func TestBroadcastLimit(t *testing.T) {
+func TestBroadcastLimit(t *testing.T) { synctest.Test(t, testBroadcastLimit) }
+
+func testBroadcastLimit(t *testing.T) {
 	r := newRig(t, Config{MaxMACs: 1, BcastPPS: 2}, true)
 	a, _ := r.channel(1, 5, false, 0)
 	lan := r.at.port(macLAN).lan
@@ -468,7 +485,7 @@ func TestBroadcastLimit(t *testing.T) {
 		_, _ = a.Write(bcast(macA))
 	}
 	_, _ = a.Write(pkt.GratuitousARP(macA, netip.MustParseAddr("10.0.0.9")))
-	waitFor(t, func() bool { st := r.sw.Stats(); return st.Bcast == 1 && st.Frames == 3 })
+	settled(t, func() bool { st := r.sw.Stats(); return st.Bcast == 1 && st.Frames == 3 })
 	for range 3 {
 		lan.next(t)
 	}
@@ -483,7 +500,9 @@ func (s sendStats) SendStats() SendStats { return s.v }
 
 // A frame above the channel's MTU is dropped (TooBig); one its Conn refuses
 // with tunx.ErrTooBig is counted as Dropped; Stats sums the channels' sends.
-func TestTooBig(t *testing.T) {
+func TestTooBig(t *testing.T) { synctest.Test(t, testTooBig) }
+
+func testTooBig(t *testing.T) {
 	r := newRig(t, Config{MaxMACs: -1}, true)
 	near, far := dgramPair()
 	near.tooBig = 1000
@@ -501,7 +520,7 @@ func TestTooBig(t *testing.T) {
 	_, _ = far.Write(pkt.EthFrame(pkt.BroadcastMAC, macA, 0x88b5, make([]byte, 1501)))
 	_, _ = lan.Write(pkt.EthFrame(macA, macLAN, 0x88b5, make([]byte, 1200)))
 	_, _ = lan.Write(pkt.EthFrame(macA, macLAN, 0x88b5, make([]byte, 1600)))
-	waitFor(t, func() bool { st := r.sw.Stats(); return st.TooBig == 2 && st.PathTooBig == 1 })
+	settled(t, func() bool { st := r.sw.Stats(); return st.TooBig == 2 && st.PathTooBig == 1 })
 	if st := r.sw.Stats(); st.Sends != (SendStats{Sent: 3, TooBig: 1}) {
 		t.Fatalf("sends %+v", st.Sends)
 	}
@@ -510,7 +529,9 @@ func TestTooBig(t *testing.T) {
 
 // The policy sees every decoded address: host addresses and exclusions
 // block both data and neighbor frames; transport exclusions keep ARP.
-func TestPolicy(t *testing.T) {
+func TestPolicy(t *testing.T) { synctest.Test(t, testPolicy) }
+
+func testPolicy(t *testing.T) {
 	self := netip.MustParseAddr("192.168.10.1")
 	visitor := netip.MustParseAddr("192.168.10.2")
 	peer := netip.MustParseAddr("192.168.10.3")
@@ -818,7 +839,9 @@ func (*failAttacher) Open(net.HardwareAddr) (tunx.Device, error) { return nil, e
 func (a *failAttacher) Close() error                             { a.closed.Store(true); return nil }
 
 // A failed Start releases the attacher and refuses channels.
-func TestStartFailure(t *testing.T) {
+func TestStartFailure(t *testing.T) { synctest.Test(t, testStartFailure) }
+
+func testStartFailure(t *testing.T) {
 	sc := lifecycle.New(context.Background(), lifecycle.Isolate(func(error) {}))
 	defer func() { sc.Close(nil); <-sc.Finished() }()
 	at := &failAttacher{}
