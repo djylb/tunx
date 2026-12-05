@@ -230,6 +230,11 @@ type UplinkOpener interface {
 // ErrNoDriver is returned when no driver serves the request.
 var ErrNoDriver = errors.New("tunx: no packet driver for this platform")
 
+// ErrTooBig reports a packet or frame above the payload limit of the path
+// it was written to. Writers that refuse such a packet return an error for
+// which errors.Is(err, ErrTooBig) holds.
+var ErrTooBig = errors.New("tunx: packet above the path's payload limit")
+
 // ErrProxyOffLink identifies a routed pool or a non-Ethernet interface
 // where on-link ARP or ND proxying does not apply.
 var ErrProxyOffLink = errors.New("tunx: neighbor proxy not applicable")

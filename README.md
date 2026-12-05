@@ -8,6 +8,7 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `tundrv` | Native layer 3 devices, MTU changes, interface addresses and routes | Linux, macOS, FreeBSD, OpenBSD, Windows |
 | `l2drv` | TAP devices, bridge and macvlan attachments, raw Ethernet neighbor ports | Linux |
 | `routedrv` | Route ownership, per-socket host routing, DNS and egress guards | Linux, macOS, Windows (amd64 and arm64) |
+| `l2switch` | Learning Ethernet switch between one LAN attachment and isolated per-owner channels, with MAC limits, broadcast limits and an address policy | All |
 | `ifplan` | Reconciliation and readback for addresses and routes on one interface | All |
 | `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4 codecs, ARP and IPv6 neighbor discovery | All |
 | `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 acquisition and renewal on an Ethernet port | All |
