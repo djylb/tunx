@@ -1016,11 +1016,13 @@ func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
 		s.lan[f.Src] = now
 	}
 	switch {
-	case pkt.IsGroup(f.Dst) && pm == nil:
-		for _, ep := range s.eps {
-			targets = append(targets, ep)
-		}
 	case pkt.IsGroup(f.Dst):
+		if pm == nil {
+			for _, ep := range s.eps {
+				targets = append(targets, ep)
+			}
+			break
+		}
 		// Every MAC port gets its copy: deliver it once per channel, on
 		// the owner's oldest port.
 		if e := s.macs[*pm]; e != nil && s.owners[e.owner].head == e {

@@ -74,11 +74,11 @@ func (d *dgram) Close() error {
 	d.once.Do(func() { close(d.done) })
 	return nil
 }
-func (*dgram) LocalAddr() net.Addr              { return nil }
-func (*dgram) RemoteAddr() net.Addr             { return nil }
-func (*dgram) SetDeadline(time.Time) error      { return nil }
-func (*dgram) SetReadDeadline(time.Time) error  { return nil }
-func (*dgram) SetWriteDeadline(time.Time) error { return nil }
+func (*dgram) LocalAddr() net.Addr                { return nil }
+func (*dgram) RemoteAddr() net.Addr               { return nil }
+func (*dgram) SetDeadline(_ time.Time) error      { return nil }
+func (*dgram) SetReadDeadline(_ time.Time) error  { return nil }
+func (*dgram) SetWriteDeadline(_ time.Time) error { return nil }
 
 // The tests run in synctest bubbles: synctest.Wait returns once every
 // goroutine of the switch is durably blocked, so whatever a frame causes
