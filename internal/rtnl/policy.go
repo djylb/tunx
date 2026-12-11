@@ -40,6 +40,9 @@ func (s policyState) apply(v4 bool, ops policyOps, check *tunx.RouteCheck) error
 	}
 	var errs []error
 	var installed []policyRoute
+	// A failed removal counts only while the route is still there: the
+	// kernel drops a device's routes with the device, racing the delete.
+	removeErrs := make(map[policyRoute]error)
 	changed := false
 	for p := range s.owned {
 		if p.dst.Addr().Is4() != v4 {
@@ -51,7 +54,7 @@ func (s policyState) apply(v4 bool, ops policyOps, check *tunx.RouteCheck) error
 		case !s.want[p]:
 			changed = true
 			if err := ops.change(p, false); err != nil {
-				errs = append(errs, fmt.Errorf("tunx: remove %s: %w", p.dst, err))
+				removeErrs[p] = fmt.Errorf("tunx: remove %s: %w", p.dst, err)
 			}
 		}
 	}
@@ -72,7 +75,15 @@ func (s policyState) apply(v4 bool, ops policyOps, check *tunx.RouteCheck) error
 		var err error
 		after, err = ops.read()
 		if err != nil {
+			for _, e := range removeErrs {
+				errs = append(errs, e)
+			}
 			return errors.Join(errors.Join(errs...), err)
+		}
+	}
+	for p, e := range removeErrs {
+		if after.routes[p] {
+			errs = append(errs, e)
 		}
 	}
 	for p := range s.owned {

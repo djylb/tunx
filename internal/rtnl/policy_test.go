@@ -52,3 +52,22 @@ func TestGatewayReadbackAndRemoval(t *testing.T) {
 		t.Fatalf("retry: %v, owned %v, actual %v", err, s.owned, actual)
 	}
 }
+
+// A removal that fails because the kernel already dropped the route
+// (with its device) is not an error once readback shows it gone.
+func TestRemovalRacingDeviceEnd(t *testing.T) {
+	gone := policyRoute{dst: netip.MustParsePrefix("10.60.0.0/16")}
+	actual := map[policyRoute]bool{gone: true}
+	s := policyState{want: map[policyRoute]bool{}, owned: maps.Clone(actual)}
+	ops := policyOps{
+		read: func() (policySnapshot, error) { return policySnapshot{routes: maps.Clone(actual)}, nil },
+		change: func(p policyRoute, add bool) error {
+			delete(actual, p) // the device went away first
+			return errors.New("no such process")
+		},
+	}
+	var c tunx.RouteCheck
+	if err := s.apply(true, ops, &c); err != nil || len(s.owned) != 0 {
+		t.Fatalf("raced removal: %v, owned %v", err, s.owned)
+	}
+}
