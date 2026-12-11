@@ -15,7 +15,12 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/wintun.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 curl -sSfL --max-time 120 -o "$tmp/wintun.zip" "https://www.wintun.net/builds/wintun-$version.zip"
 echo "$zip_sum  $tmp/wintun.zip" | "${checksum[@]}" -c - >/dev/null
-unzip -q "$tmp/wintun.zip" -d "$tmp"
+if command -v unzip >/dev/null; then
+	unzip -q "$tmp/wintun.zip" -d "$tmp"
+else
+	# Some runner images ship Python but no unzip.
+	"$(command -v python3 || command -v python)" -m zipfile -e "$tmp/wintun.zip" "$tmp"
+fi
 for arch in amd64:amd64 arm64:arm64 386:x86; do
 	goarch=${arch%%:*} warch=${arch#*:}
 	want=$(cat "$dst/$goarch/wintun.dll.sha256")
