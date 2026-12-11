@@ -66,7 +66,10 @@ func (p *platform) init(x *dev, _ tunx.TunConfig) error {
 }
 
 // configure applies the versioned address and route plan to this interface.
-func (p *platform) configure(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
+func (p *platform) configure(version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
+	if err := ifplan.CheckNoPreferredSource(routes); err != nil {
+		return tunx.Applied{}, err
+	}
 	// Adding an IPv6 alias installs its connected prefix in the kernel.
 	// Point-to-point IPv4 addresses need an explicit network route.
 	var onLink []netip.Prefix
@@ -99,7 +102,7 @@ func (o bsdOps) Inspect() (ifplan.Observed, error) {
 	if sockErr == nil {
 		defer func() { _ = unix.Close(fd) }()
 	}
-	out := ifplan.Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[netip.Prefix]bool{}}
+	out := ifplan.Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[tunx.Route]bool{}}
 	for _, a := range addrs {
 		p, parseErr := netip.ParsePrefix(a.String())
 		if parseErr != nil {
@@ -139,7 +142,7 @@ func (o bsdOps) Inspect() (ifplan.Observed, error) {
 			continue
 		}
 		if prefix := routePrefix(rm); prefix.IsValid() {
-			out.Routes[prefix] = true
+			out.Routes[tunx.Route{Dst: prefix}] = true
 		}
 	}
 	return out, nil
@@ -281,9 +284,15 @@ func (o bsdOps) DelAddr(a netip.Prefix) error { return o.addrIoctl(a, false) }
 
 // AddRoute adds r as an interface route on the interface; a route of the same
 // prefix anywhere is EEXIST (never replaced).
-func (o bsdOps) AddRoute(r netip.Prefix) error { return o.route(unix.RTM_ADD, r) }
+func (o bsdOps) AddRoute(route tunx.Route) error {
+	r := route.Dst
+	return o.route(unix.RTM_ADD, r)
+}
 
-func (o bsdOps) DelRoute(r netip.Prefix) error { return o.route(unix.RTM_DELETE, r) }
+func (o bsdOps) DelRoute(route tunx.Route) error {
+	r := route.Dst
+	return o.route(unix.RTM_DELETE, r)
+}
 
 func (o bsdOps) route(typ int, r netip.Prefix) error {
 	dst, m := r.Masked().Addr(), mask(r)

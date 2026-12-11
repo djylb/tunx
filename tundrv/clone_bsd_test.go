@@ -36,11 +36,11 @@ func TestBSDRouteConflictRoot(t *testing.T) {
 	r := netip.MustParsePrefix("198.19.78.0/24")
 	otherAddr := []netip.Prefix{netip.MustParsePrefix("198.18.79.1/32")}
 	ownerAddr := netip.MustParsePrefix("198.18.78.1/32")
-	if _, err := owner.Configure(1, []netip.Prefix{ownerAddr}, []netip.Prefix{r}); err != nil {
+	if _, err := owner.Configure(1, []netip.Prefix{ownerAddr}, tunx.DirectRoutes([]netip.Prefix{r})); err != nil {
 		t.Fatal(err)
 	}
 	// The local host route and the explicit static route can have different priorities.
-	got, err := other.Configure(1, otherAddr, []netip.Prefix{r, ownerAddr})
+	got, err := other.Configure(1, otherAddr, tunx.DirectRoutes([]netip.Prefix{r, ownerAddr}))
 	if err == nil || got != (tunx.Applied{V6: 1}) {
 		t.Fatalf("conflicting route: %+v, %v", got, err)
 	}

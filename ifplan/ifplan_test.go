@@ -20,29 +20,36 @@ func (f *fakeOps) do(op string, p netip.Prefix) error {
 	if f.fail[op+" "+p.String()] {
 		return errors.New("exists")
 	}
-	var m map[netip.Prefix]bool
-	if op[1] == 'a' {
-		m = f.state.Addresses
-	} else {
-		m = f.state.Routes
-	}
-	if op[0] == '+' {
-		m[p] = true
-	} else {
-		delete(m, p)
+	switch op {
+	case "+a":
+		f.state.Addresses[p] = true
+	case "-a":
+		delete(f.state.Addresses, p)
 	}
 	return nil
 }
 func (f *fakeOps) Inspect() (Observed, error) {
 	if f.state.Addresses == nil {
-		f.state = Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[netip.Prefix]bool{}}
+		f.state = Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[tunx.Route]bool{}}
 	}
 	return f.state, nil
 }
-func (f *fakeOps) AddAddr(p netip.Prefix) error  { return f.do("+a", p) }
-func (f *fakeOps) DelAddr(p netip.Prefix) error  { return f.do("-a", p) }
-func (f *fakeOps) AddRoute(p netip.Prefix) error { return f.do("+r", p) }
-func (f *fakeOps) DelRoute(p netip.Prefix) error { return f.do("-r", p) }
+func (f *fakeOps) AddAddr(p netip.Prefix) error { return f.do("+a", p) }
+func (f *fakeOps) DelAddr(p netip.Prefix) error { return f.do("-a", p) }
+func (f *fakeOps) AddRoute(r tunx.Route) error {
+	if err := f.do("+r", r.Dst); err != nil {
+		return err
+	}
+	f.state.Routes[r] = true
+	return nil
+}
+func (f *fakeOps) DelRoute(r tunx.Route) error {
+	if err := f.do("-r", r.Dst); err != nil {
+		return err
+	}
+	delete(f.state.Routes, r)
+	return nil
+}
 
 func pp(s ...string) []netip.Prefix {
 	var out []netip.Prefix
@@ -55,7 +62,7 @@ func pp(s ...string) []netip.Prefix {
 func TestSetDiff(t *testing.T) {
 	var s State
 	o := &fakeOps{}
-	if _, err := s.Set(o, 1, pp("10.8.0.2/24"), pp("192.168.1.0/24", "fd00::/64")); err != nil {
+	if _, err := s.Set(o, 1, pp("10.8.0.2/24"), tunx.DirectRoutes(pp("192.168.1.0/24", "fd00::/64"))); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"+a 10.8.0.2/24", "+r 192.168.1.0/24", "+r fd00::/64"}
@@ -64,11 +71,11 @@ func TestSetDiff(t *testing.T) {
 	}
 	o.log = nil
 	// Same again: nothing to do.
-	if _, err := s.Set(o, 1, pp("10.8.0.2/24"), pp("192.168.1.0/24", "fd00::/64")); err != nil || len(o.log) != 0 {
+	if _, err := s.Set(o, 1, pp("10.8.0.2/24"), tunx.DirectRoutes(pp("192.168.1.0/24", "fd00::/64"))); err != nil || len(o.log) != 0 {
 		t.Fatalf("idempotent: %v %v", err, o.log)
 	}
 	// Change: one route and the address go, one route comes.
-	if _, err := s.Set(o, 2, pp("10.8.0.3/24"), pp("fd00::/64", "10.9.0.0/16")); err != nil {
+	if _, err := s.Set(o, 2, pp("10.8.0.3/24"), tunx.DirectRoutes(pp("fd00::/64", "10.9.0.0/16"))); err != nil {
 		t.Fatal(err)
 	}
 	want = []string{"+a 10.8.0.3/24", "+r 10.9.0.0/16", "-r 192.168.1.0/24", "-a 10.8.0.2/24"}
@@ -90,7 +97,7 @@ func TestSetDiff(t *testing.T) {
 func TestSetFailedRouteNotOwned(t *testing.T) {
 	var s State
 	o := &fakeOps{fail: map[string]bool{"+r 192.168.1.0/24": true}}
-	_, err := s.Set(o, 1, nil, pp("192.168.1.0/24", "10.9.0.0/16"))
+	_, err := s.Set(o, 1, nil, tunx.DirectRoutes(pp("192.168.1.0/24", "10.9.0.0/16")))
 	if err == nil {
 		t.Fatal("want the route error")
 	}
@@ -104,9 +111,9 @@ func TestSetFailedRouteNotOwned(t *testing.T) {
 }
 
 func TestOnLink(t *testing.T) {
-	got := OnLink(pp("10.8.0.2/24", "10.8.0.1/32", "fd00::2/64", "fd00::1/128"), pp("192.168.1.0/24", "10.8.0.0/24"))
+	got := OnLink(pp("10.8.0.2/24", "10.8.0.1/32", "fd00::2/64", "fd00::1/128"), tunx.DirectRoutes(pp("192.168.1.0/24", "10.8.0.0/24")))
 	want := pp("192.168.1.0/24", "10.8.0.0/24", "fd00::/64")
-	if !slices.Equal(got, want) {
+	if !slices.Equal(got, tunx.DirectRoutes(want)) {
 		t.Fatalf("OnLink = %v, want %v", got, want)
 	}
 }
@@ -118,11 +125,11 @@ func TestPartialRemovalRetryAndStaleVersion(t *testing.T) {
 	o := new(fakeOps)
 	addrs := pp("192.0.2.2/24", "2001:db8::2/64")
 	routes := pp("198.51.100.0/24", "2001:db8:1::/64")
-	if _, err := s.Set(o, 1, addrs, routes); err != nil {
+	if _, err := s.Set(o, 1, addrs, tunx.DirectRoutes(routes)); err != nil {
 		t.Fatal(err)
 	}
 	o.fail = map[string]bool{"-r 198.51.100.0/24": true, "-a 192.0.2.2/24": true}
-	got, err := s.Set(o, 2, addrs[1:], routes[1:])
+	got, err := s.Set(o, 2, addrs[1:], tunx.DirectRoutes(routes[1:]))
 	if err == nil {
 		t.Fatalf("partial removal reported success: %+v", got)
 	}
@@ -130,18 +137,18 @@ func TestPartialRemovalRetryAndStaleVersion(t *testing.T) {
 		t.Fatalf("partial %+v %v", got, err)
 	}
 	o.log = nil
-	if _, err := s.Set(o, 1, addrs, routes); err == nil || len(o.log) != 0 {
+	if _, err := s.Set(o, 1, addrs, tunx.DirectRoutes(routes)); err == nil || len(o.log) != 0 {
 		t.Fatalf("stale: %v %v", err, o.log)
 	}
 	clear(o.fail)
-	if got, err = s.Set(o, 2, addrs[1:], routes[1:]); err != nil || got.V4 != 2 || got.V6 != 2 {
+	if got, err = s.Set(o, 2, addrs[1:], tunx.DirectRoutes(routes[1:])); err != nil || got.V4 != 2 || got.V6 != 2 {
 		t.Fatalf("retry %+v %v", got, err)
 	}
 	if !slices.Equal(o.log, []string{"-r 198.51.100.0/24", "-a 192.0.2.2/24"}) {
 		t.Fatalf("retry changed other family: %v", o.log)
 	}
 	o.state.Addresses[addrs[1]] = false
-	got, err = s.Set(o, 2, addrs[1:], routes[1:])
+	got, err = s.Set(o, 2, addrs[1:], tunx.DirectRoutes(routes[1:]))
 	if err == nil {
 		t.Fatalf("tentative address reported success: %+v", got)
 	}
@@ -153,9 +160,9 @@ func TestPartialRemovalRetryAndStaleVersion(t *testing.T) {
 func TestBorrowedAddressAndCanonicalRoute(t *testing.T) {
 	var state State
 	addr := netip.MustParsePrefix("192.0.2.7/24")
-	o := &fakeOps{state: Observed{Addresses: map[netip.Prefix]bool{addr: true}, Routes: map[netip.Prefix]bool{}}}
+	o := &fakeOps{state: Observed{Addresses: map[netip.Prefix]bool{addr: true}, Routes: map[tunx.Route]bool{}}}
 	routes := pp("198.51.100.7/24")
-	if _, err := state.Set(o, 1, []netip.Prefix{addr}, routes); err != nil {
+	if _, err := state.Set(o, 1, []netip.Prefix{addr}, tunx.DirectRoutes(routes)); err != nil {
 		t.Fatal(err)
 	}
 	a, r := state.Owned()
@@ -163,7 +170,7 @@ func TestBorrowedAddressAndCanonicalRoute(t *testing.T) {
 		t.Fatalf("owned %v %v, input %v", a, r, routes)
 	}
 	for _, bad := range []struct{ a, r []netip.Prefix }{{a: []netip.Prefix{{}}}, {r: []netip.Prefix{{}}}} {
-		if _, err := state.Set(o, 3, bad.a, bad.r); err == nil {
+		if _, err := state.Set(o, 3, bad.a, tunx.DirectRoutes(bad.r)); err == nil {
 			t.Fatal("accepted invalid prefix")
 		}
 	}

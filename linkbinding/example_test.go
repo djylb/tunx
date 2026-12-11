@@ -13,7 +13,7 @@ import (
 // read back from the installed address and route plan.
 type memoryInterface struct{ address netip.Prefix }
 
-func (d *memoryInterface) Configure(v uint64, addresses, _ []netip.Prefix) (tunx.Applied, error) {
+func (d *memoryInterface) Configure(v uint64, addresses []netip.Prefix, _ []tunx.Route) (tunx.Applied, error) {
 	d.address = netip.Prefix{}
 	if len(addresses) > 0 {
 		d.address = addresses[0]

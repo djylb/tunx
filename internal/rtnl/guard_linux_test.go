@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/djylb/tunx"
 	"net"
 	"net/netip"
 	"os/exec"
@@ -79,7 +80,7 @@ func TestGuardInNetns(t *testing.T) {
 		}
 		defer c.Close()
 		if _, err := c.Set(1, []netip.Prefix{netip.MustParsePrefix("10.1.0.2/24"), netip.MustParsePrefix("fd01::2/64")},
-			[]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}); err != nil {
+			tunx.DirectRoutes([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")})); err != nil {
 			return err
 		}
 		const mark, table, block = 0x6e7063, 0x6e7063, 0x6e7064

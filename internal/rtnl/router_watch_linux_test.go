@@ -55,14 +55,14 @@ func TestRouterWatchInNetns(t *testing.T) {
 		// it would be the first report, with nothing restored).
 		other := netip.MustParsePrefix("10.40.0.0/16")
 		o := &Router{fd: r.fd, index: ifi.Index, cfg: testConfig(103, 104, 1, 1)}
-		if err := o.route(unix.RTM_NEWROUTE, other, netip.Addr{}, false); err != nil {
+		if err := o.route(unix.RTM_NEWROUTE, policyRoute{dst: other}); err != nil {
 			return err
 		}
-		if err := o.route(unix.RTM_DELROUTE, other, netip.Addr{}, false); err != nil {
+		if err := o.route(unix.RTM_DELROUTE, policyRoute{dst: other}); err != nil {
 			return err
 		}
 		// Someone removes both routes and the intercept rule.
-		if err := errors.Join(r.route(unix.RTM_DELROUTE, via[0], netip.Addr{}, false), r.route(unix.RTM_DELROUTE, via[1], netip.Addr{}, false),
+		if err := errors.Join(r.route(unix.RTM_DELROUTE, policyRoute{dst: via[0]}), r.route(unix.RTM_DELROUTE, policyRoute{dst: via[1]}),
 			routerRules(r.cfg, unix.AF_INET)[1].request(r.fd, unix.RTM_DELRULE)); err != nil {
 			return err
 		}

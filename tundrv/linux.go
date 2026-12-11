@@ -59,8 +59,12 @@ func (p *platform) close() { p.conf.Close() }
 
 // Configure sets exactly addrs and routes on this interface (and only on
 // it).
-func (x *dev) Configure(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
+func (x *dev) Configure(version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
 	return x.plat.conf.Set(version, addrs, routes)
+}
+
+func (x *dev) ReadConfig() ([]netip.Prefix, []tunx.Route, error) {
+	return x.plat.conf.ReadConfig()
 }
 
 func (p *platform) setMTU(mtu int) error { return p.conf.SetMTU(mtu) }

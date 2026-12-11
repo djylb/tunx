@@ -70,7 +70,35 @@ type BatchDevice interface {
 // routes on that interface and nothing else. A device handed in by a
 // platform is not Configurable: the platform applies them.
 type Configurable interface {
-	Configure(version uint64, addrs, routes []netip.Prefix) (Applied, error)
+	Configure(version uint64, addrs []netip.Prefix, routes []Route) (Applied, error)
+}
+
+// Route is a direct route through the device. A valid Src requests the
+// preferred source address of locally originated packets matching Dst.
+type Route struct {
+	Dst netip.Prefix
+	Src netip.Addr
+}
+
+// DirectRoutes makes routes without a preferred source.
+func DirectRoutes(prefixes []netip.Prefix) []Route {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	routes := make([]Route, len(prefixes))
+	for i, p := range prefixes {
+		routes[i].Dst = p
+	}
+	return routes
+}
+
+// SourceDevice supports per-route preferred sources and detailed readback.
+// ReadConfig reports preferred addresses and exact owned routes currently
+// present on this device, including their observed preferred sources.
+type SourceDevice interface {
+	Device
+	Configurable
+	ReadConfig() (addrs []netip.Prefix, routes []Route, err error)
 }
 
 // RouteOwner identifies a particular live host interface and the address
@@ -268,11 +296,23 @@ type Router interface {
 	Close() error
 }
 
+// SourceRouter supports preferred sources on policy routes.
+type SourceRouter interface {
+	Router
+	SetSourceRoutes(version uint64, via []Route, throw []netip.Prefix, gw4, gw6 netip.Addr) (Applied, error)
+}
+
 // RouteCheck is what Router.Routes found.
 type RouteCheck struct {
 	// Version identifies the desired plan at the time of the check.
 	Version uint64
 	Applied Applied
+	// Verified and Throws are the exact routes read back by a SourceRouter.
+	// PolicyApplied verifies its rules and transport exceptions independently
+	// of individual route failures.
+	Verified      []Route
+	Throws        []netip.Prefix
+	PolicyApplied Applied
 	// Restored are the installed ranges that were missing (removed from
 	// outside) and are installed again.
 	Restored []netip.Prefix

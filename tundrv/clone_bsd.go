@@ -113,7 +113,7 @@ func (x *dev) interfaceName() (string, error) {
 	return ifi.Name, nil
 }
 
-func (x *dev) Configure(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
+func (x *dev) Configure(version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if x.closed {

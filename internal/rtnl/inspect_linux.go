@@ -7,6 +7,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/ifplan"
 )
 
@@ -17,7 +18,7 @@ func (o ifOps) Inspect() (ifplan.Observed, error) {
 	if err != nil {
 		return ifplan.Observed{}, err
 	}
-	s := ifplan.Observed{Addresses: addrs, Routes: map[netip.Prefix]bool{}}
+	s := ifplan.Observed{Addresses: addrs, Routes: map[tunx.Route]bool{}}
 	for _, fam := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		rs, err := dumpRoutes(fd, fam)
 		if err != nil {
@@ -25,7 +26,7 @@ func (o ifOps) Inspect() (ifplan.Observed, error) {
 		}
 		for _, e := range rs {
 			if e.table == unix.RT_TABLE_MAIN && e.oif == o.index && e.typ == unix.RTN_UNICAST && e.protocol == unix.RTPROT_STATIC && !e.gateway.IsValid() {
-				s.Routes[e.dst] = true
+				s.Routes[tunx.Route{Dst: e.dst, Src: e.src}] = true
 			}
 		}
 	}

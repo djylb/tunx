@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/djylb/tunx"
+	"github.com/djylb/tunx/ifplan"
 	"github.com/djylb/tunx/internal/prefixes"
 )
 
@@ -105,6 +106,11 @@ func openRouter(name string, c tunx.RouteConfig, owner bool, shared *Rules) (*Ro
 // valid, else device routes) and throw, adding what is new and deleting
 // what is no longer wanted; a prefix in both is thrown.
 func (r *Router) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (tunx.Applied, error) {
+	return r.SetSourceRoutes(version, tunx.DirectRoutes(via), throw, gw4, gw6)
+}
+
+// SetSourceRoutes sets the policy and each via route's preferred source.
+func (r *Router) SetSourceRoutes(version uint64, via []tunx.Route, throw []netip.Prefix, gw4, gw6 netip.Addr) (tunx.Applied, error) {
 	r.shared.mu.Lock()
 	defer r.shared.mu.Unlock()
 	if r.fd <= 0 {
@@ -113,7 +119,7 @@ func (r *Router) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.A
 	if version == 0 || version < r.version {
 		return tunx.Applied{}, tunx.ErrStaleVersion
 	}
-	via, err := prefixes.Networks(via)
+	via, err := ifplan.NormalizeRoutes(via)
 	if err != nil {
 		return tunx.Applied{}, err
 	}
@@ -125,7 +131,8 @@ func (r *Router) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.A
 	for _, p := range throw {
 		want[policyRoute{dst: p, throw: true}] = true
 	}
-	for _, p := range via {
+	for _, route := range via {
+		p := route.Dst
 		if want[policyRoute{dst: p, throw: true}] {
 			continue
 		}
@@ -133,7 +140,7 @@ func (r *Router) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.A
 		if p.Addr().Is4() {
 			gw = gw4
 		}
-		want[policyRoute{dst: p, gateway: gw}] = true
+		want[policyRoute{dst: p, gateway: gw, src: route.Src}] = true
 	}
 	r.version, r.plan = version, want
 	r.shared.planPeers()
@@ -228,7 +235,7 @@ func (r *Router) peerFamily(fam uint8, c *tunx.RouteCheck) error {
 					return err
 				}
 				if snapshot.routes[path] {
-					if err = removed(member.route(unix.RTM_DELROUTE, path.dst, path.gateway, false)); err != nil {
+					if err = removed(member.route(unix.RTM_DELROUTE, path)); err != nil {
 						return err
 					}
 				}
@@ -243,7 +250,7 @@ func (r *Router) peerFamily(fam uint8, c *tunx.RouteCheck) error {
 			if add {
 				typ = unix.RTM_NEWROUTE
 			}
-			return r.route(typ, path.dst, netip.Addr{}, true)
+			return r.route(typ, path)
 		},
 	}, c)
 }
@@ -334,7 +341,8 @@ func tableRules(c tunx.RouteConfig, fam uint8, prio uint32) []ruleKey {
 
 // route adds or deletes a route of the table: a throw route, via gw on
 // the interface (on link), or a device route of the interface.
-func (r *Router) route(typ uint16, dst netip.Prefix, gw netip.Addr, throw bool) error {
+func (r *Router) route(typ uint16, path policyRoute) error {
+	dst, gw := path.dst, path.gateway
 	m := unix.RtMsg{Family: family(dst.Addr()), Dst_len: uint8(dst.Bits()), Table: unix.RT_TABLE_UNSPEC,
 		Protocol: unix.RTPROT_STATIC, Scope: unix.RT_SCOPE_UNIVERSE, Type: unix.RTN_UNICAST}
 	var attrs []byte
@@ -343,7 +351,7 @@ func (r *Router) route(typ uint16, dst netip.Prefix, gw netip.Addr, throw bool) 
 	}
 	attrs = attrU32(attrs, unix.RTA_TABLE, r.cfg.Table)
 	switch {
-	case throw:
+	case path.throw:
 		m.Type = unix.RTN_THROW
 	case gw.IsValid():
 		m.Flags = rtnhOnlink
@@ -352,6 +360,9 @@ func (r *Router) route(typ uint16, dst netip.Prefix, gw netip.Addr, throw bool) 
 	default:
 		m.Scope = unix.RT_SCOPE_LINK
 		attrs = attrU32(attrs, unix.RTA_OIF, uint32(r.index))
+	}
+	if path.src.IsValid() {
+		attrs = attr(attrs, unix.RTA_PREFSRC, path.src.AsSlice())
 	}
 	flags := uint16(unix.NLM_F_ACK)
 	if typ == unix.RTM_NEWROUTE {
@@ -400,7 +411,7 @@ func (r *Router) snapshot(fam uint8) (policySnapshot, error) {
 			s.local = append(s.local, e.dst)
 		case e.table == r.cfg.Table && e.protocol == unix.RTPROT_STATIC:
 			if e.typ == unix.RTN_THROW || e.typ == unix.RTN_UNICAST && e.oif == r.index {
-				s.routes[policyRoute{dst: e.dst, gateway: e.gateway, throw: e.typ == unix.RTN_THROW}] = true
+				s.routes[policyRoute{dst: e.dst, gateway: e.gateway, src: e.src, throw: e.typ == unix.RTN_THROW}] = true
 			}
 		}
 	}
@@ -420,7 +431,7 @@ func (r *Router) reconcileFamily(fam uint8, c *tunx.RouteCheck) error {
 			if add {
 				typ = unix.RTM_NEWROUTE
 			}
-			return r.route(typ, p.dst, p.gateway, p.throw)
+			return r.route(typ, p)
 		},
 	}
 	err := r.apply(fam == unix.AF_INET, ops, c)
@@ -431,7 +442,15 @@ func (r *Router) reconcileFamily(fam uint8, c *tunx.RouteCheck) error {
 			break
 		}
 	}
-	return errors.Join(err, r.applyRules(fam, used, c))
+	ruleErr := r.applyRules(fam, used, c)
+	if ruleErr == nil {
+		if fam == unix.AF_INET {
+			c.PolicyApplied.V4 = r.version
+		} else {
+			c.PolicyApplied.V6 = r.version
+		}
+	}
+	return errors.Join(err, ruleErr)
 }
 
 func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
@@ -556,7 +575,7 @@ func (k routerKept) check() {
 // routeEntry is one route of a dump.
 type routeEntry struct {
 	dst           netip.Prefix
-	gateway       netip.Addr
+	gateway, src  netip.Addr
 	oif           int
 	table         uint32
 	typ, protocol uint8
@@ -596,6 +615,8 @@ func parseRoute(b []byte) (routeEntry, bool) {
 			if len(v) >= 4 {
 				e.table = ne.Uint32(v)
 			}
+		case unix.RTA_PREFSRC:
+			e.src, _ = netip.AddrFromSlice(v)
 		case unix.RTA_GATEWAY:
 			e.gateway, _ = netip.AddrFromSlice(v)
 		case unix.RTA_VIA:

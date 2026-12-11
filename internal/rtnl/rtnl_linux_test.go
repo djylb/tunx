@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/djylb/tunx"
 	"net"
 	"net/netip"
 	"os"
@@ -152,7 +153,7 @@ func TestLinkAndAddrsInNetns(t *testing.T) {
 		}
 		defer c.Close()
 		a4, a6 := netip.MustParsePrefix("10.9.0.1/24"), netip.MustParsePrefix("fd09::1/64")
-		if _, err := c.Set(1, []netip.Prefix{a4, a6}, []netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")}); err != nil {
+		if _, err := c.Set(1, []netip.Prefix{a4, a6}, tunx.DirectRoutes([]netip.Prefix{netip.MustParsePrefix("10.10.0.0/16")})); err != nil {
 			return err
 		}
 		as, _ := ifi.Addrs()
@@ -187,7 +188,7 @@ func TestLinkAndAddrsInNetns(t *testing.T) {
 		}
 		// A route of a prefix the main table already has elsewhere is an
 		// error, never replaced.
-		if _, err := c.Set(3, []netip.Prefix{a4}, []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")}); err == nil {
+		if _, err := c.Set(3, []netip.Prefix{a4}, tunx.DirectRoutes([]netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")})); err == nil {
 			return errors.New("a route over the address's link route was accepted")
 		}
 		if _, err := AddMacvlan("t-mv0", "tunx:test", ifi.Index, net.HardwareAddr{0xfe, 9, 8, 7, 6, 5}, 1400); err != nil {

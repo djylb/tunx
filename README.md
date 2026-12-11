@@ -52,6 +52,10 @@ func configure(addr netip.Prefix) (err error) {
 
 `Configure` accepts the complete desired address and route lists. Start at version 1 and increment for each new plan. Reuse the same version to retry a partial installation. The returned `Applied.V4` and `Applied.V6` report which families the driver verified. Routes use masked network prefixes. Interface addresses retain their host bits. An empty plan removes previously owned entries. Routes are installed exclusively, and a conflicting route produces an error.
 
+Pass a `[]tunx.Route` for the routes. Each route has a destination `Dst` and an optional preferred source address `Src`. Use `tunx.DirectRoutes` to turn a list of prefixes into routes without explicit sources. On Linux, set `Src` to a local address of the destination's family and include that address in the device plan when the device owns it. Linux installs it as `RTA_PREFSRC` and verifies it on readback. A `tunx.SourceDevice` also exposes `ReadConfig` for checking individual addresses and routes. Drivers without preferred-source support return an error matching `errors.ErrUnsupported` when a source is requested.
+
+A Linux policy router also implements `tunx.SourceRouter`. Use `SetSourceRoutes` to specify sources for its device routes. `Router.Routes` reports the verified entries and policy rules.
+
 ## Adopt an open TUN descriptor
 
 On Linux, macOS, FreeBSD and OpenBSD, `tundrv.Driver` supports the optional `tunx.TUNFDOpener` interface. Pass a descriptor from the process or service that configured the interface.

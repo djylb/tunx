@@ -306,7 +306,10 @@ func (p *platform) close() {}
 
 // Configure sets exactly addrs and routes on this adapter (and only on
 // it).
-func (x *dev) Configure(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
+func (x *dev) Configure(version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
+	if err := ifplan.CheckNoPreferredSource(routes); err != nil {
+		return tunx.Applied{}, err
+	}
 	return x.plat.plan.Set(winOps{luid: x.plat.luid}, version, addrs, routes)
 }
 
@@ -324,7 +327,7 @@ func (o winOps) Inspect() (ifplan.Observed, error) {
 		return ifplan.Observed{}, err
 	}
 	defer windows.FreeMibTable(winip.Pointer(routes))
-	out := ifplan.Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[netip.Prefix]bool{}}
+	out := ifplan.Observed{Addresses: map[netip.Prefix]bool{}, Routes: map[tunx.Route]bool{}}
 	for _, a := range unsafe.Slice(&addrs.Table[0], addrs.NumEntries) { //nolint:gosec // G103: NumEntries rows follow Table in this system allocation.
 		if a.InterfaceLuid == o.luid {
 			p := netip.PrefixFrom(sockaddrAddr(winip.Pointer(&a.Address)), int(a.OnLinkPrefixLength))
@@ -334,7 +337,7 @@ func (o winOps) Inspect() (ifplan.Observed, error) {
 	for _, r := range routes.Rows() {
 		if r.InterfaceLuid == o.luid && r.Protocol == windows.MIB_IPPROTO_NETMGMT && sockaddrAddr(winip.Pointer(&r.NextHop)).IsUnspecified() {
 			p := netip.PrefixFrom(sockaddrAddr(winip.Pointer(&r.DestinationPrefix.Prefix)), int(r.DestinationPrefix.PrefixLength))
-			out.Routes[p] = true
+			out.Routes[tunx.Route{Dst: p}] = true
 		}
 	}
 	return out, nil
@@ -380,14 +383,18 @@ func (o winOps) DelAddr(a netip.Prefix) error {
 
 // AddRoute adds r on this adapter only if no other interface routes the
 // same prefix (never shadow or replace another route).
-func (o winOps) AddRoute(r netip.Prefix) error {
+func (o winOps) AddRoute(route tunx.Route) error {
+	r := route.Dst
+
 	if idx := o.routedElsewhere(r.Masked()); idx != 0 {
 		return errors.New("tunx: already routed via interface " + strconv.Itoa(int(idx)))
 	}
 	return winip.ChangeRoute(o.luid, r.Masked(), netip.Addr{}, 0, true)
 }
 
-func (o winOps) DelRoute(r netip.Prefix) error {
+func (o winOps) DelRoute(route tunx.Route) error {
+	r := route.Dst
+
 	return winip.ChangeRoute(o.luid, r.Masked(), netip.Addr{}, 0, false)
 }
 

@@ -5,6 +5,7 @@ package rtnl
 import (
 	"errors"
 	"fmt"
+	"github.com/djylb/tunx"
 	"net/netip"
 	"testing"
 	"time"
@@ -38,7 +39,7 @@ func TestGuardWatchInNetns(t *testing.T) {
 		}
 		// The host's default route: what the kill switch keeps unmarked
 		// traffic off.
-		if err := routeReq(0, unix.RTM_NEWROUTE, ifi.Index, netip.MustParsePrefix("0.0.0.0/0")); err != nil {
+		if err := routeReq(0, unix.RTM_NEWROUTE, ifi.Index, tunx.Route{Dst: netip.MustParsePrefix("0.0.0.0/0")}); err != nil {
 			return err
 		}
 		const table, block, mark = 104, 105, 0x10

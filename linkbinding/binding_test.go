@@ -321,7 +321,7 @@ type configurable struct {
 	addresses []netip.Prefix
 }
 
-func (d *configurable) Configure(version uint64, addrs, _ []netip.Prefix) (tunx.Applied, error) {
+func (d *configurable) Configure(version uint64, addrs []netip.Prefix, _ []tunx.Route) (tunx.Applied, error) {
 	d.seen = append(d.seen, version)
 	d.addresses = slices.Clone(addrs)
 	return d.report, nil

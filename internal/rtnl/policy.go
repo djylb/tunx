@@ -14,6 +14,7 @@ import (
 type policyRoute struct {
 	dst     netip.Prefix
 	gateway netip.Addr
+	src     netip.Addr
 	throw   bool
 }
 
@@ -105,8 +106,13 @@ func (s policyState) apply(v4 bool, ops policyOps, check *tunx.RouteCheck) error
 		if p.dst.Addr().Is4() != v4 {
 			continue
 		}
-		if !s.owned[p] {
+		switch {
+		case !s.owned[p]:
 			errs = append(errs, fmt.Errorf("tunx: missing route %s via %s", p.dst, p.gateway))
+		case p.throw:
+			check.Throws = append(check.Throws, p.dst)
+		default:
+			check.Verified = append(check.Verified, tunx.Route{Dst: p.dst, Src: p.src})
 		}
 		if p.throw || p.dst.Bits() == 0 {
 			continue

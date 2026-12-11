@@ -54,7 +54,7 @@ func openBatchPeer(local, remote netip.Addr, offload bool) (*dev, error) {
 			return nil, err
 		}
 	}
-	if _, err := d.Configure(1, []netip.Prefix{netip.PrefixFrom(local, 32)}, []netip.Prefix{netip.PrefixFrom(remote, 32)}); err != nil {
+	if _, err := d.Configure(1, []netip.Prefix{netip.PrefixFrom(local, 32)}, []tunx.Route{{Dst: netip.PrefixFrom(remote, 32)}}); err != nil {
 		_ = d.Close()
 		return nil, err
 	}

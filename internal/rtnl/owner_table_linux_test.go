@@ -96,7 +96,7 @@ func TestOwnerTableInNetns(t *testing.T) {
 		}
 		// Readback reflects the kernel: a route removed from outside is
 		// reported and installed again.
-		if err := owner.route(unix.RTM_DELROUTE, host, netip.Addr{}, false); err != nil {
+		if err := owner.route(unix.RTM_DELROUTE, policyRoute{dst: host}); err != nil {
 			return err
 		}
 		ck, err := owner.Routes()

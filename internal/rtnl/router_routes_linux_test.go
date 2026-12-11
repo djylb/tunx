@@ -70,7 +70,7 @@ func TestRouterRoutesInNetns(t *testing.T) {
 			return fmt.Errorf("intact policy: %+v", ck)
 		}
 		// Someone else removes a route, the throw route and the rules.
-		if err := errors.Join(r.route(unix.RTM_DELROUTE, via[0], netip.Addr{}, false), r.route(unix.RTM_DELROUTE, thr, netip.Addr{}, true),
+		if err := errors.Join(r.route(unix.RTM_DELROUTE, policyRoute{dst: via[0]}), r.route(unix.RTM_DELROUTE, policyRoute{dst: thr, throw: true}),
 			routerRules(r.cfg, unix.AF_INET)[1].request(r.fd, unix.RTM_DELRULE)); err != nil {
 			return err
 		}
@@ -125,7 +125,7 @@ func TestPeerHostRollbackInNetns(t *testing.T) {
 		if _, err = r.Set(1, []netip.Prefix{netip.MustParsePrefix("2001:db8:44::/64"), host(first).dst}, nil, netip.Addr{}, netip.Addr{}); err != nil {
 			return err
 		}
-		if err = r.route(unix.RTM_NEWROUTE, host(second).dst, netip.Addr{}, true); err != nil {
+		if err = r.route(unix.RTM_NEWROUTE, policyRoute{dst: host(second).dst, throw: true}); err != nil {
 			return err
 		}
 		if err = r.SetTransportPeers([]netip.AddrPort{second}); !errors.Is(err, unix.EEXIST) {
@@ -135,7 +135,7 @@ func TestPeerHostRollbackInNetns(t *testing.T) {
 		if err != nil || !snapshot.routes[host(first)] || !snapshot.routes[host(second)] {
 			return fmt.Errorf("rollback removed a host exception: %w", err)
 		}
-		if err = r.route(unix.RTM_DELROUTE, host(second).dst, netip.Addr{}, true); err != nil {
+		if err = r.route(unix.RTM_DELROUTE, policyRoute{dst: host(second).dst, throw: true}); err != nil {
 			return err
 		}
 		if err = r.SetTransportPeers([]netip.AddrPort{second}); err != nil {

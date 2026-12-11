@@ -129,7 +129,7 @@ func (t *tap) Layer() tunx.Layer           { return tunx.L2 }
 func (t *tap) MAC() net.HardwareAddr       { return t.mac }
 func (t *tap) Name() string                { return t.name }
 func (t *tap) Close() error                { t.conf.Close(); return t.f.Close() } // the kernel removes a non-persistent TAP
-func (t *tap) Configure(version uint64, a, r []netip.Prefix) (tunx.Applied, error) {
+func (t *tap) Configure(version uint64, a []netip.Prefix, r []tunx.Route) (tunx.Applied, error) {
 	return t.conf.Set(version, a, r)
 }
 

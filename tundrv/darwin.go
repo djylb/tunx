@@ -28,6 +28,6 @@ func (p *platform) setMTU(mtu int) error {
 
 func (*platform) close() {}
 
-func (x *dev) Configure(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
+func (x *dev) Configure(version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
 	return x.plat.configure(version, addrs, routes)
 }

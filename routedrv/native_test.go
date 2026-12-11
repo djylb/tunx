@@ -464,7 +464,7 @@ func TestNativeEstablishedFlows(t *testing.T) {
 		}
 	})
 	dst := netip.MustParseAddr("198.18.202.2")
-	_, err = dev.(tunx.Configurable).Configure(1, []netip.Prefix{netip.MustParsePrefix("198.18.202.1/24")}, []netip.Prefix{netip.PrefixFrom(dst, 32)})
+	_, err = dev.(tunx.Configurable).Configure(1, []netip.Prefix{netip.MustParsePrefix("198.18.202.1/24")}, []tunx.Route{{Dst: netip.PrefixFrom(dst, 32)}})
 	if err != nil {
 		t.Fatal(err)
 	}

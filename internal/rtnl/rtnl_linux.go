@@ -286,13 +286,23 @@ func (c *IfConfig) SetMTU(mtu int) error {
 // prefix elsewhere in the main table is an error, never replaced.
 // An IPv4 address gets its subnet broadcast address, and the kernel adds
 // the address's link route.
-func (c *IfConfig) Set(version uint64, addrs, routes []netip.Prefix) (tunx.Applied, error) {
+func (c *IfConfig) Set(version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.fd <= 0 {
 		return tunx.Applied{}, net.ErrClosed
 	}
 	return c.plan.Set(ifOps{fd: c.fd, index: c.Index}, version, addrs, routes)
+}
+
+// ReadConfig verifies this interface's addresses and exact owned routes.
+func (c *IfConfig) ReadConfig() ([]netip.Prefix, []tunx.Route, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd <= 0 {
+		return nil, nil, net.ErrClosed
+	}
+	return c.plan.ReadConfig(ifOps{fd: c.fd, index: c.Index})
 }
 
 // OwnedRoutes returns the address and route entries Set still owns after
@@ -318,9 +328,9 @@ type ifOps struct{ fd, index int }
 func (o ifOps) AddAddr(a netip.Prefix) error {
 	return addrReq(o.fd, unix.RTM_NEWADDR, o.index, a)
 }
-func (o ifOps) DelAddr(a netip.Prefix) error  { return addrReq(o.fd, unix.RTM_DELADDR, o.index, a) }
-func (o ifOps) AddRoute(r netip.Prefix) error { return routeReq(o.fd, unix.RTM_NEWROUTE, o.index, r) }
-func (o ifOps) DelRoute(r netip.Prefix) error { return routeReq(o.fd, unix.RTM_DELROUTE, o.index, r) }
+func (o ifOps) DelAddr(a netip.Prefix) error { return addrReq(o.fd, unix.RTM_DELADDR, o.index, a) }
+func (o ifOps) AddRoute(r tunx.Route) error  { return routeReq(o.fd, unix.RTM_NEWROUTE, o.index, r) }
+func (o ifOps) DelRoute(r tunx.Route) error  { return routeReq(o.fd, unix.RTM_DELROUTE, o.index, r) }
 
 func family(a netip.Addr) uint8 {
 	if a.Is4() {
@@ -359,12 +369,16 @@ func addrReq(fd int, typ uint16, index int, a netip.Prefix) error {
 	return requestOn(fd, typ, flags, msgBytes(&m), attrs)
 }
 
-func routeReq(fd int, typ uint16, index int, r netip.Prefix) error {
+func routeReq(fd int, typ uint16, index int, route tunx.Route) error {
+	r := route.Dst
 	m := unix.RtMsg{Family: family(r.Addr()), Dst_len: uint8(r.Bits()), Table: unix.RT_TABLE_MAIN,
 		Protocol: unix.RTPROT_STATIC, Scope: unix.RT_SCOPE_LINK, Type: unix.RTN_UNICAST}
 	attrs := attr(nil, unix.RTA_DST, r.Addr().AsSlice())
 	attrs = attrU32(attrs, unix.RTA_OIF, uint32(index))
 	flags := uint16(unix.NLM_F_ACK)
+	if route.Src.IsValid() {
+		attrs = attr(attrs, unix.RTA_PREFSRC, route.Src.AsSlice())
+	}
 	if typ == unix.RTM_NEWROUTE {
 		flags |= unix.NLM_F_CREATE | unix.NLM_F_EXCL
 	}
