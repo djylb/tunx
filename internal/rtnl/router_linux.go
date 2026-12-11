@@ -5,6 +5,7 @@ package rtnl
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"net"
 	"net/netip"
@@ -19,9 +20,10 @@ import (
 
 // Rule priorities of the intercept policy (before the main table's 32766),
 // per family: main without its default routes first, then every unmarked
-// packet to the intercept table.
+// packet to each owner table and to the intercept table.
 const (
-	prioSuppress  = 12
+	prioSuppress  = 11
+	prioOwner     = 12
 	prioIntercept = 13
 	fibRuleInvert = 0x2 // FIB_RULE_INVERT
 	rtnhOnlink    = 0x4 // RTNH_F_ONLINK
@@ -45,11 +47,27 @@ type Router struct {
 	fd, index int
 	cfg       tunx.RouteConfig
 	watchOnce sync.Once
+	owner     bool // cfg.Table is an owner table
 }
 
 // OpenRouter binds the interface and policy sockets in the calling namespace.
 // Routers from the same factory share rule references.
 func OpenRouter(name string, c tunx.RouteConfig, shared *Rules) (*Router, error) {
+	return openRouter(name, c, false, shared)
+}
+
+// OpenTableRouter opens the router of owner table table; a table has one
+// open router at a time. It shares the suppress rule and transport peers
+// of the policy; its peer exceptions are throw routes in its own table.
+func OpenTableRouter(name string, c tunx.RouteConfig, table uint32, shared *Rules) (*Router, error) {
+	if !c.OwnerTables.Contains(table) {
+		return nil, fmt.Errorf("tunx: table %d is not an owner table", table)
+	}
+	c.Table = table
+	return openRouter(name, c, true, shared)
+}
+
+func openRouter(name string, c tunx.RouteConfig, owner bool, shared *Rules) (*Router, error) {
 	ifi, err := net.InterfaceByName(name)
 	if err != nil {
 		return nil, err
@@ -63,8 +81,17 @@ func OpenRouter(name string, c tunx.RouteConfig, shared *Rules) (*Router, error)
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	r := &Router{owned: map[policyRoute]bool{}, shared: shared, fd: fd, w: w, index: ifi.Index, cfg: c, rules: map[ruleKey]bool{}}
+	r := &Router{owned: map[policyRoute]bool{}, shared: shared, fd: fd, w: w, index: ifi.Index, cfg: c, rules: map[ruleKey]bool{}, owner: owner}
 	shared.mu.Lock()
+	if owner {
+		for other := range shared.routers {
+			if other.owner && other.cfg.Table == c.Table {
+				shared.mu.Unlock()
+				_ = errors.Join(w.close(), unix.Close(fd))
+				return nil, fmt.Errorf("tunx: owner table %d is in use", c.Table)
+			}
+		}
+	}
 	if !shared.initialized {
 		shared.peers = slices.Clone(c.TransportPeers)
 		shared.initialized = true
@@ -120,6 +147,9 @@ func (r *Router) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.A
 func (rs *Rules) planPeers() {
 	hosts := make(map[policyRoute]bool)
 	for r := range rs.routers {
+		if r.owner {
+			continue
+		}
 		for path := range r.plan {
 			if path.throw {
 				continue
@@ -134,6 +164,10 @@ func (rs *Rules) planPeers() {
 	}
 	rs.hosts.want = hosts
 	for r := range rs.routers {
+		if r.owner {
+			r.want = peerThrows(r.plan, rs.peers)
+			continue
+		}
 		r.want = r.plan
 		if len(hosts) == 0 {
 			continue
@@ -147,6 +181,30 @@ func (rs *Rules) planPeers() {
 	}
 }
 
+// peerThrows gives an owner table a throw route for each covered peer.
+func peerThrows(plan map[policyRoute]bool, peers []netip.AddrPort) map[policyRoute]bool {
+	if len(peers) == 0 {
+		return plan
+	}
+	want := maps.Clone(plan)
+	for path := range plan {
+		if path.throw {
+			continue
+		}
+		for _, peer := range peers {
+			a := peer.Addr()
+			if path.dst.Contains(a) {
+				host := netip.PrefixFrom(a, a.BitLen())
+				want[policyRoute{dst: host, throw: true}] = true
+				if path.dst == host {
+					delete(want, path)
+				}
+			}
+		}
+	}
+	return want
+}
+
 func (r *Router) peerFamily(fam uint8, c *tunx.RouteCheck) error {
 	hosts := r.shared.hosts
 	if len(hosts.want) == 0 && len(hosts.owned) == 0 {
@@ -155,6 +213,9 @@ func (r *Router) peerFamily(fam uint8, c *tunx.RouteCheck) error {
 	// Transfer an already owned throw to the policy. If an old exact tunnel
 	// route occupies the key, verify its full identity before withdrawing it.
 	for member := range r.shared.routers {
+		if member.owner {
+			continue
+		}
 		for path := range member.owned {
 			if family(path.dst.Addr()) != fam || !hosts.want[policyRoute{dst: path.dst, throw: true}] {
 				continue
@@ -259,7 +320,12 @@ func (r *Router) Close() error {
 // default routes (left out with tunnelLocal), then the intercept table
 // for unmarked packets.
 func routerRules(c tunx.RouteConfig, fam uint8) []ruleKey {
-	in := ruleKey{fam: fam, prio: c.PriorityBase + prioIntercept, table: c.Table, mark: c.Mark.Value, mask: c.Mark.Mask, invert: true}
+	return tableRules(c, fam, prioIntercept)
+}
+
+// tableRules are the rules of a router whose table is looked up at prio.
+func tableRules(c tunx.RouteConfig, fam uint8, prio uint32) []ruleKey {
+	in := ruleKey{fam: fam, prio: c.PriorityBase + prio, table: c.Table, mark: c.Mark.Value, mask: c.Mark.Mask, invert: true}
 	if c.TunnelLocal {
 		return []ruleKey{in}
 	}
@@ -342,8 +408,10 @@ func (r *Router) snapshot(fam uint8) (policySnapshot, error) {
 }
 
 func (r *Router) reconcileFamily(fam uint8, c *tunx.RouteCheck) error {
-	if err := r.peerFamily(fam, c); err != nil {
-		return err
+	if !r.owner {
+		if err := r.peerFamily(fam, c); err != nil {
+			return err
+		}
 	}
 	ops := policyOps{
 		read: func() (policySnapshot, error) { return r.snapshot(fam) },
@@ -372,7 +440,7 @@ func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
 		return readErr
 	}
 	var errs []error
-	keys := routerRules(r.cfg, fam)
+	keys := r.ruleKeys(fam)
 	changed := false
 	for _, k := range keys {
 		switch {
@@ -413,6 +481,13 @@ func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
 	return errors.Join(errs...)
 }
 
+func (r *Router) ruleKeys(fam uint8) []ruleKey {
+	if r.owner {
+		return tableRules(r.cfg, fam, prioOwner)
+	}
+	return routerRules(r.cfg, fam)
+}
+
 func policyRules(fd int, fam uint8) (map[ruleKey]bool, error) {
 	have := map[ruleKey]bool{}
 	err := walkDump(fd, unix.RTM_GETRULE, unix.RTM_NEWRULE, fam, 4, func(b []byte) {
@@ -442,7 +517,7 @@ type routerKept struct {
 func (k routerKept) changed(typ uint16, b []byte) bool {
 	if typ == unix.RTM_DELRULE {
 		p, ok := rulePrio(b)
-		return ok && (p == k.r.cfg.PriorityBase+prioSuppress || p == k.r.cfg.PriorityBase+prioIntercept)
+		return ok && p >= k.r.cfg.PriorityBase+prioSuppress && p <= k.r.cfg.PriorityBase+prioIntercept
 	}
 	e, ok := parseRoute(b)
 	if !ok {

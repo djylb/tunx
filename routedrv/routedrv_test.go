@@ -41,12 +41,28 @@ func TestRouteConfig(t *testing.T) {
 	same := good
 	same.BlockTable = same.Table
 	invalid = append(invalid, same)
+	for _, r := range []tunx.TableRange{{First: 0, Count: 2}, {First: 99, Count: 2}, {First: 101, Count: 1}, {First: 250, Count: 10}, {First: math.MaxUint32, Count: 2}} {
+		c := good
+		c.OwnerTables = r
+		invalid = append(invalid, c)
+	}
+	owners := good
+	owners.OwnerTables = tunx.TableRange{First: 1000, Count: 64}
+	if err := owners.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TableRouter(good); err == nil {
+		t.Fatal("owner router factory without owner tables")
+	}
 	for _, c := range invalid {
 		if c.Validate() == nil {
 			t.Fatalf("accepted %+v", c)
 		}
 		if r, err := Router(c); err == nil || r != nil {
 			t.Fatal("invalid router factory")
+		}
+		if r, err := TableRouter(c); err == nil || r != nil {
+			t.Fatal("invalid owner router factory")
 		}
 		if g, err := Guard(c); err == nil || g != nil {
 			t.Fatal("invalid guard factory")

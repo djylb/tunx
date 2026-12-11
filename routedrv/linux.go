@@ -3,6 +3,8 @@
 package routedrv
 
 import (
+	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"sync"
@@ -25,6 +27,30 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 			return nil, err
 		}
 		r, err := rtnl.OpenRouter(name, cfg, rules)
+		if err != nil {
+			return nil, err
+		}
+		return r, nil
+	}, nil
+}
+
+func tableRouter(c tunx.RouteConfig) (tunx.TableRouterFunc, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	if c.OwnerTables.Count == 0 {
+		return nil, errors.New("tunx: no owner tables reserved")
+	}
+	c.TransportPeers = slices.Clone(c.TransportPeers)
+	return func(name string, table uint32) (tunx.Router, error) {
+		if !c.OwnerTables.Contains(table) {
+			return nil, fmt.Errorf("tunx: table %d is not an owner table", table)
+		}
+		cfg, rules, err := claimedLinux(c)
+		if err != nil {
+			return nil, err
+		}
+		r, err := rtnl.OpenTableRouter(name, cfg, table, rules)
 		if err != nil {
 			return nil, err
 		}

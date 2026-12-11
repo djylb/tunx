@@ -299,8 +299,11 @@ const RoutePriorityCount = 16
 type RouteConfig struct {
 	Table, BlockTable uint32
 	PriorityBase      uint32
-	Mark              Mark
-	TunnelLocal       bool
+	// OwnerTables reserves the tables of owner routers (Linux), disjoint
+	// from Table and BlockTable. Recovery removes every route in them.
+	OwnerTables TableRange
+	Mark        Mark
+	TunnelLocal bool
 	// TransportPeers identifies the TCP and UDP endpoints that carry the tunnel.
 	// Covered endpoints get host route exceptions. macOS and Windows also
 	// permit them through the exit guard. Linux uses the socket mark.
@@ -325,6 +328,16 @@ func (c RouteConfig) Validate() error {
 	if c.Table == c.BlockTable {
 		return errors.New("tunx: routing tables must differ")
 	}
+	if o := c.OwnerTables; o.Count != 0 {
+		if o.First == 0 || o.First > math.MaxUint32-(o.Count-1) {
+			return errors.New("tunx: invalid owner table range")
+		}
+		for _, t := range [...]uint32{c.Table, c.BlockTable, 253, 254, 255} {
+			if o.Contains(t) {
+				return fmt.Errorf("tunx: owner table range holds table %d", t)
+			}
+		}
+	}
 	if c.PriorityBase == 0 || c.PriorityBase > math.MaxUint32-(RoutePriorityCount-1) {
 		return errors.New("tunx: invalid priority band")
 	}
@@ -336,6 +349,23 @@ func (c RouteConfig) Validate() error {
 
 // RouterFunc opens the Router of the interface named name.
 type RouterFunc func(name string) (Router, error)
+
+// TableRouterFunc opens a Router of the interface named name whose
+// routes live in table, one of RouteConfig.OwnerTables, instead of the
+// policy's Table. Owner tables are looked up after the host's specific
+// routes and before Table, so their ranges win over Table's and the
+// rest falls through. A table has one open Router at a time. Routes
+// reads the table back from the system. Close withdraws its routes and
+// rule; it may be repeated.
+type TableRouterFunc func(name string, table uint32) (Router, error)
+
+// TableRange reserves Count consecutive routing tables from First.
+type TableRange struct{ First, Count uint32 }
+
+// Contains reports whether table t is in the range.
+func (r TableRange) Contains(t uint32) bool {
+	return r.Count != 0 && t >= r.First && t-r.First < r.Count
+}
 
 // Guard protects DNS and optionally all host egress. Linux captures DNS with
 // routing rules. macOS and Windows block DNS on other interfaces, with

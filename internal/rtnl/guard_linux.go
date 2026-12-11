@@ -277,7 +277,7 @@ func (k guardKept) check() {
 // request installs or deletes exactly the selectors represented by r.
 func (r ruleKey) request(fd int, typ uint16) error {
 	if typ == unix.RTM_DELRULE {
-		_, err := removeRules(fd, r.fam, map[uint32]ruleKey{r.prio: r})
+		_, err := removeRules(fd, r.fam, byPrio(map[uint32]ruleKey{r.prio: r}))
 		return err
 	}
 	h := make([]byte, sizeofRuleHdr)

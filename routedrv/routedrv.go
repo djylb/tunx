@@ -15,6 +15,11 @@ import (
 // Router builds a factory whose devices share the policy rules.
 func Router(c tunx.RouteConfig) (tunx.RouterFunc, error) { return router(c) }
 
+// TableRouter builds a factory of owner routers sharing the policy rules.
+// Each opened router installs into one of c.OwnerTables. Policy routing
+// by table is available on Linux only.
+func TableRouter(c tunx.RouteConfig) (tunx.TableRouterFunc, error) { return tableRouter(c) }
+
 // Supported reports whether this platform implements policy routing.
 func Supported() (ok bool, why string) { return supported() }
 
@@ -73,7 +78,7 @@ func TransportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
 }
 
 func sameConfig(a, b tunx.RouteConfig) bool {
-	return a.Table == b.Table && a.BlockTable == b.BlockTable && a.PriorityBase == b.PriorityBase &&
+	return a.Table == b.Table && a.BlockTable == b.BlockTable && a.PriorityBase == b.PriorityBase && a.OwnerTables == b.OwnerTables &&
 		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) &&
 		reflect.ValueOf(a.Report) == reflect.ValueOf(b.Report) //nolint:govet // reflectvaluecompare: compare callback identity, including closure data.
 }

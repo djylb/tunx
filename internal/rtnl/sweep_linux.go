@@ -54,7 +54,17 @@ func Sweep(c tunx.RouteConfig) (rules, routes int, err error) {
 				}
 			}
 		}
-		n, deleteErr := removeRules(fd, fam, expected)
+		ownerRules := tableRules(c, fam, prioOwner)
+		owner := ownerRules[len(ownerRules)-1]
+		want := func(r ruleKey) (ruleKey, bool) {
+			if r.prio == owner.prio && c.OwnerTables.Contains(r.table) {
+				k := owner
+				k.table = r.table
+				return k, true
+			}
+			return byPrio(expected)(r)
+		}
+		n, deleteErr := removeRules(fd, fam, want)
 		rules += n
 		errs = append(errs, deleteErr)
 		es, derr := dump(fd, unix.RTM_GETROUTE, unix.RTM_NEWROUTE, fam)
@@ -63,7 +73,7 @@ func Sweep(c tunx.RouteConfig) (rules, routes int, err error) {
 		}
 		for _, b := range es {
 			e, ok := parseRoute(b)
-			if !ok || (e.table != c.Table && e.table != c.BlockTable) {
+			if !ok || (e.table != c.Table && e.table != c.BlockTable && !c.OwnerTables.Contains(e.table)) {
 				continue
 			}
 			if err := requestOn(fd, unix.RTM_DELROUTE, unix.NLM_F_ACK, b, nil); err != nil {
@@ -79,10 +89,18 @@ func Sweep(c tunx.RouteConfig) (rules, routes int, err error) {
 	return rules, routes, errors.Join(errs...)
 }
 
+// byPrio expects the rule of each priority in m.
+func byPrio(m map[uint32]ruleKey) func(ruleKey) (ruleKey, bool) {
+	return func(r ruleKey) (ruleKey, bool) {
+		k, ok := m[r.prio]
+		return k, ok
+	}
+}
+
 // Linux rule_find treats a zero mark, absent mask and absent selectors as
 // wildcards, even for a DELRULE made from a dump. Check dump order before
 // deleting: an earlier, more specific rule can otherwise be removed instead.
-func removeRules(fd int, fam uint8, expected map[uint32]ruleKey) (int, error) {
+func removeRules(fd int, fam uint8, expected func(ruleKey) (ruleKey, bool)) (int, error) {
 	entries, err := dump(fd, unix.RTM_GETRULE, unix.RTM_NEWRULE, fam)
 	if err != nil {
 		return 0, err
@@ -92,7 +110,7 @@ func removeRules(fd int, fam uint8, expected map[uint32]ruleKey) (int, error) {
 	var errs []error
 	for _, b := range entries {
 		r, exact := parseRule(b)
-		k, ok := expected[r.prio]
+		k, ok := expected(r)
 		if !ok || r.table != k.table {
 			continue
 		}
