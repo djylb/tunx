@@ -27,13 +27,13 @@ func pfIO[T any](fd int, number uintptr, arg *T) error {
 }
 
 type pfRule struct {
-	action         uint32
-	_              uint32 // ticket, kept from DIOCGETRULES
-	poolTicket     uint32
-	_              uint32 // nr
-	_              [1024]byte // anchor path (root)
-	call           [1024]byte
-	_              [1040]byte // struct pf_rule, kept as fetched
+	action     uint32
+	_          uint32 // ticket, kept from DIOCGETRULES
+	poolTicket uint32
+	_          uint32     // nr
+	_          [1024]byte // anchor path (root)
+	call       [1024]byte
+	_          [1040]byte // struct pf_rule, kept as fetched
 }
 
 // installFilterHook makes anchor "tunx/*" the first root filter rule. Rules
