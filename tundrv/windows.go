@@ -26,11 +26,10 @@ import (
 
 // detect: Wintun needs an elevated process and a loadable wintun.dll; a
 // family forwards when it is on for at least one interface of the host
-// (Set-NetIPInterface -Forwarding Enabled, or IPEnableRouter for IPv4;
-// never turned on here).
+// (never turned on here; fwdHints say how).
 func detect() tunx.Caps {
 	var c tunx.Caps
-	if !windows.GetCurrentProcessToken().IsElevated() {
+	if !elevated() {
 		c.WhyTUN = append(c.WhyTUN, "not elevated: run with administrator privileges")
 		return c
 	}
@@ -39,13 +38,39 @@ func detect() tunx.Caps {
 		return c
 	}
 	c.TUN = true
+	v := windows.RtlGetVersion()
+	h4, h6 := fwdHints(v.MajorVersion, v.MinorVersion)
 	if on, _ := hostForwards(windows.AF_INET); !on {
-		c.NoFwd4 = "IPv4 forwarding is off on every interface: enable it on the LAN interface (Set-NetIPInterface -AddressFamily IPv4 -Forwarding Enabled, or IPEnableRouter) and route the pool to this host"
+		c.NoFwd4 = "IPv4 forwarding is off on every interface: " + h4 + " and route the pool to this host"
 	}
 	if on, _ := hostForwards(windows.AF_INET6); !on {
-		c.NoFwd6 = "IPv6 forwarding is off on every interface: enable it on the LAN interface (Set-NetIPInterface -AddressFamily IPv6 -Forwarding Enabled) and route the pool to this host"
+		c.NoFwd6 = "IPv6 forwarding is off on every interface: " + h6 + " and route the pool to this host"
 	}
 	return c
+}
+
+// elevated reports whether the process token is elevated. The token is
+// opened and closed: the GetCurrentProcessToken pseudo-handle needs
+// Windows 8.
+func elevated() bool {
+	var t windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &t); err != nil {
+		return false
+	}
+	defer func() { _ = t.Close() }()
+	return t.IsElevated()
+}
+
+// fwdHints are how to turn forwarding on for IPv4 and IPv6 on Windows
+// major.minor: Set-NetIPInterface needs Windows 8 (6.2); before it,
+// IPEnableRouter (IPv4) and netsh (IPv6).
+func fwdHints(major, minor uint32) (v4, v6 string) {
+	if major > 6 || major == 6 && minor >= 2 {
+		return "enable it on the LAN interface (Set-NetIPInterface -AddressFamily IPv4 -Forwarding Enabled, or IPEnableRouter)",
+			"enable it on the LAN interface (Set-NetIPInterface -AddressFamily IPv6 -Forwarding Enabled)"
+	}
+	return `set IPEnableRouter=1 (DWORD) under HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters and restart Windows, or run netsh interface ipv4 set interface "<LAN>" forwarding=enabled`,
+		`run netsh interface ipv6 set interface "<LAN>" forwarding=enabled`
 }
 
 // Interface types not counted as the host forwarding (netioapi/ipifcons.h).
@@ -104,6 +129,13 @@ const wintunName = "wintun.dll"
 // the user cache directory; or else the one next to the executable or in
 // System32. Nothing is downloaded.
 func loadWintun() error {
+	// The wintun package loads the module with the LOAD_LIBRARY_SEARCH_*
+	// flags, which Windows 7 has only with KB2533623 (it brings
+	// AddDllDirectory); without it every load fails with
+	// ERROR_INVALID_PARAMETER, whatever is preloaded here.
+	if procAddDllDirectory.Find() != nil {
+		return errNoSearchFlags
+	}
 	name, _ := windows.UTF16PtrFromString(wintunName)
 	var h windows.Handle
 	if windows.GetModuleHandleEx(windows.GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, name, &h) == nil {
@@ -121,6 +153,13 @@ func loadWintun() error {
 	}
 	return nil
 }
+
+// procAddDllDirectory exists exactly where LoadLibraryEx takes the
+// LOAD_LIBRARY_SEARCH_* flags (Windows 8, or 7 with KB2533623).
+var procAddDllDirectory = windows.NewLazySystemDLL("kernel32.dll").NewProc("AddDllDirectory")
+
+// errNoSearchFlags: Windows 7 without KB2533623.
+var errNoSearchFlags = errors.New("tunx: Wintun needs the Windows 7 update KB2533623 (LoadLibraryEx search flags, AddDllDirectory): install it, then restart")
 
 // errNoWintun: a build without an embedded wintun.dll found none next to
 // the executable or in System32.

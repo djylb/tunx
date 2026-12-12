@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -73,7 +74,7 @@ func hasRoute(luid uint64, p netip.Prefix) bool {
 // routes on it, changes them and closes it (elevated only; it touches
 // nothing but its own adapter).
 func TestWindowsWintunElevated(t *testing.T) {
-	if !windows.GetCurrentProcessToken().IsElevated() {
+	if !elevated() {
 		t.Skip("needs an elevated process")
 	}
 	if err := loadWintun(); errors.Is(err, errNoWintun) {
@@ -119,5 +120,21 @@ func TestWindowsWintunElevated(t *testing.T) {
 	}
 	if hasAddr(x.plat.luid, a6.Addr()) || hasRoute(x.plat.luid, r4) || hasRoute(x.plat.luid, r6) {
 		t.Fatal("removed address or routes still present")
+	}
+}
+
+// The forwarding hints name Set-NetIPInterface only from Windows 8 on.
+func TestFwdHints(t *testing.T) {
+	for _, c := range []struct {
+		major, minor uint32
+		new          bool
+	}{{6, 1, false}, {6, 0, false}, {6, 2, true}, {6, 3, true}, {10, 0, true}} {
+		v4, v6 := fwdHints(c.major, c.minor)
+		if got := strings.Contains(v4+v6, "Set-NetIPInterface"); got != c.new {
+			t.Errorf("%d.%d: %q %q", c.major, c.minor, v4, v6)
+		}
+		if !c.new && (!strings.Contains(v4, "IPEnableRouter") || !strings.Contains(v6, "netsh")) {
+			t.Errorf("%d.%d: %q %q", c.major, c.minor, v4, v6)
+		}
 	}
 }

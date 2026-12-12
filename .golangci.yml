@@ -56,6 +56,14 @@ linters:
     # doc comments say so, and a sentinel would only be tested and dropped.
     - nilnil
   settings:
+    forbidigo:
+      forbid:
+        # golangci-lint's default.
+        - pattern: ^(fmt\.Print.*|print|println)$
+        # Pseudo-handle tokens need Windows 8 (D291): open the real token
+        # (windows.OpenProcessToken with TOKEN_QUERY) and close it.
+        - pattern: ^windows\.GetCurrent(Process|Thread|ThreadEffective)Token$
+          msg: Windows 8+ pseudo-handle; use windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, ...) and Close (D291)
     govet:
       enable-all: true
       disable:
