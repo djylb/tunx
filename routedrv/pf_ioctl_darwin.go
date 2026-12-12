@@ -26,7 +26,18 @@ func pfIO[T any](fd int, number uintptr, arg *T) error {
 	return unix.IoctlSetInt(fd, uint(request), int(uintptr(unsafe.Pointer(arg)))) //nolint:gosec // G103: PF expects the address of this pinned ABI-sized buffer.
 }
 
-func restoreFilterHook() error {
+type pfRule struct {
+	action, ticket, poolTicket, nr uint32
+	_                              [1024]byte // anchor path (root)
+	call                           [1024]byte
+	_                              [1040]byte // struct pf_rule, kept as fetched
+}
+
+// installFilterHook makes anchor "tunx/*" the first root filter rule. Rules
+// in the host ruleset ahead of it (the com.apple anchors on a stock macOS)
+// could otherwise end evaluation with a quick pass before the guard sees the
+// packet, so its position is part of the guard's contract.
+func installFilterHook() error {
 	fd, err := unix.Open("/dev/pf", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -34,11 +45,7 @@ func restoreFilterHook() error {
 	defer func() { _ = unix.Close(fd) }()
 	// Get the active filter ticket first. A concurrent root replacement
 	// invalidates it, leaving that writer's ruleset intact.
-	var rule struct {
-		action, ticket, poolTicket, nr uint32
-		anchor, call                   [1024]byte
-		body                           [1040]byte
-	}
+	var rule pfRule
 	if err = pfIO(fd, 6, &rule); err != nil {
 		return err
 	} // DIOCGETRULES (PF_PASS)
@@ -57,6 +64,43 @@ func restoreFilterHook() error {
 	copy(rule.call[:], "tunx/*")
 	// Darwin's rtableid is an interface scope; zero (IFSCOPE_NONE) is unset.
 	return pfIO(fd, 26, &rule) // DIOCCHANGERULE
+}
+
+// removeFilterHook deletes every root filter rule that calls "tunx/*". A
+// concurrent root change invalidates the ticket and fails the removal; a
+// policy that loses its hook to a race restores it on its next drift check.
+func removeFilterHook() error {
+	fd, err := unix.Open("/dev/pf", unix.O_RDWR|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	for {
+		var rules pfRule
+		if err = pfIO(fd, 6, &rules); err != nil {
+			return err
+		} // DIOCGETRULES (PF_PASS)
+		found := false
+		for i := range rules.nr {
+			rule := pfRule{ticket: rules.ticket, nr: i}
+			if err = pfIO(fd, 7, &rule); err != nil {
+				return err
+			} // DIOCGETRULE
+			if string(bytes.TrimRight(rule.call[:], "\x00")) != "tunx/*" {
+				continue
+			}
+			// The fetched body selects the filter ruleset for the change.
+			rule.action, rule.ticket, rule.nr = 5, rules.ticket, i // PF_CHANGE_REMOVE
+			if err = pfIO(fd, 26, &rule); err != nil {
+				return err
+			} // DIOCCHANGERULE
+			found = true
+			break
+		}
+		if !found {
+			return nil
+		}
+	}
 }
 
 // Both DIOCGETSTATES and DIOCGETSTARTERS take a byte length and a buffer.

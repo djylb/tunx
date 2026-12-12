@@ -84,9 +84,8 @@ jobs:
           go test -race -c -o "$RUNNER_TEMP/tundrv.test" ./tundrv
           go test -race -c -o "$RUNNER_TEMP/routedrv.test" ./routedrv
           sudo "$RUNNER_TEMP/tundrv.test" -test.v -test.timeout=90s
-          # Install the dedicated hook in this disposable VM's filter rules.
-          awk '/^anchor / && !hook { print "anchor \"tunx/*\""; hook=1 } { print } END { if (!hook) exit 1 }' /etc/pf.conf > "$RUNNER_TEMP/pf.conf"
-          sudo /sbin/pfctl -f "$RUNNER_TEMP/pf.conf"
+          # Load the stock ruleset (com.apple anchors first); the guard inserts its own hook.
+          sudo /sbin/pfctl -f /etc/pf.conf
           if ! sudo /sbin/pfctl -si | grep -q 'Status: Enabled'; then
             sudo /sbin/pfctl -e
           fi
