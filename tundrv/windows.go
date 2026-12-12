@@ -31,10 +31,12 @@ func detect() tunx.Caps {
 	var c tunx.Caps
 	if !elevated() {
 		c.WhyTUN = append(c.WhyTUN, "not elevated: run with administrator privileges")
+		c.TUNLack = tunx.LackDenied
 		return c
 	}
 	if err := loadWintun(); err != nil {
 		c.WhyTUN = append(c.WhyTUN, err.Error())
+		c.TUNLack = tunx.LackNoDevice
 		return c
 	}
 	c.TUN = true
@@ -42,9 +44,11 @@ func detect() tunx.Caps {
 	h4, h6 := fwdHints(v.MajorVersion, v.MinorVersion)
 	if on, _ := hostForwards(windows.AF_INET); !on {
 		c.NoFwd4 = "IPv4 forwarding is off on every interface: " + h4 + " and route the pool to this host"
+		c.Fwd4Lack = tunx.LackDisabled
 	}
 	if on, _ := hostForwards(windows.AF_INET6); !on {
 		c.NoFwd6 = "IPv6 forwarding is off on every interface: " + h6 + " and route the pool to this host"
+		c.Fwd6Lack = tunx.LackDisabled
 	}
 	return c
 }

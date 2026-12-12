@@ -479,6 +479,8 @@ type nativeGuard struct {
 
 	firewall      firewall
 	block, closed bool
+	// failed is the last check error reported; a repeat is not.
+	failed string
 }
 
 func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
@@ -589,6 +591,13 @@ func (r *nativeRouter) checkGuard() {
 		if err == nil {
 			restored = 1
 		}
+	}
+	if err == nil {
+		g.failed = ""
+	} else if msg := err.Error(); msg != g.failed {
+		g.failed = msg
+	} else {
+		err = nil // reported already
 	}
 	report := p.cfg.Report
 	p.Unlock()

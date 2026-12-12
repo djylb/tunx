@@ -176,11 +176,33 @@ type Attacher interface {
 	Close() error
 }
 
+// Lack classifies why a host facility is unavailable, so a program can
+// tell what the user can do about it without parsing the reason text.
+type Lack uint8
+
+// Kinds of Lack.
+const (
+	// LackNone: the facility is available.
+	LackNone Lack = iota
+	// LackDenied: the process lacks the privilege (root, CAP_NET_ADMIN,
+	// an elevated token); running with it fixes it.
+	LackDenied
+	// LackNoDevice: the kernel module, device node or driver is missing.
+	LackNoDevice
+	// LackDisabled: a host setting turns it off (forwarding sysctl).
+	LackDisabled
+	// LackUnsupported: this platform or build does not have it.
+	LackUnsupported
+)
+
 // Caps is what a driver can do on this host, each with the reasons it
 // cannot (what the user can do about it) when it cannot.
 type Caps struct {
 	// WhyTUN and WhyTAP say why TUN or TAP is false.
 	WhyTUN, WhyTAP []string
+	// TUNLack classifies WhyTUN (LackNone when TUN); Fwd4Lack and
+	// Fwd6Lack classify NoFwd4 and NoFwd6.
+	TUNLack, Fwd4Lack, Fwd6Lack Lack
 	// Attach are the attachments that work here; WhyAttach why the
 	// others do not, AttachWarn caveats of working ones (a wireless
 	// macvlan parent).
@@ -348,7 +370,9 @@ type RouteConfig struct {
 	// Covered endpoints get host route exceptions. macOS and Windows also
 	// permit them through the exit guard. Linux uses the socket mark.
 	TransportPeers []netip.AddrPort
-	// Report receives guard repairs and errors. It may be nil.
+	// Report receives guard repairs and errors; a check error equal to the
+	// previous one is not reported again until a check succeeds. It may
+	// be nil.
 	Report func(restored int, err error)
 }
 

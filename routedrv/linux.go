@@ -60,6 +60,13 @@ func tableRouter(c tunx.RouteConfig) (tunx.TableRouterFunc, error) {
 
 func supported() (bool, string) { return true, "" }
 
+func privileged() (tunx.Lack, string) {
+	if !CanManageLinks() {
+		return tunx.LackDenied, "no CAP_NET_ADMIN: run as root or grant it (setcap cap_net_admin+ep, container --cap-add NET_ADMIN)"
+	}
+	return tunx.LackNone, ""
+}
+
 func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err

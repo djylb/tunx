@@ -21,7 +21,20 @@ func Router(c tunx.RouteConfig) (tunx.RouterFunc, error) { return router(c) }
 func TableRouter(c tunx.RouteConfig) (tunx.TableRouterFunc, error) { return tableRouter(c) }
 
 // Supported reports whether this platform implements policy routing.
+// Without it every factory returns tunx.ErrNoDriver; with it Privileged
+// says whether this process may apply it.
 func Supported() (ok bool, why string) { return supported() }
+
+// Privileged classifies whether this process may change routes, policy
+// rules and the exit guard (LackNone: it may), with what the user can
+// do about it. It has no side effects; a program asks it again when its
+// privileges may have changed.
+func Privileged() (lack tunx.Lack, why string) {
+	if ok, why := supported(); !ok {
+		return tunx.LackUnsupported, why
+	}
+	return privileged()
+}
 
 // Guard builds a factory for the DNS guard and optional kill switch.
 // On macOS, transport exceptions apply to every process with the guard's

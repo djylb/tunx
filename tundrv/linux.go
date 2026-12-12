@@ -24,14 +24,17 @@ func detect() tunx.Caps {
 	}
 	if !rtnl.HasCap(rtnl.CapNetAdmin) {
 		c.WhyTUN = append(c.WhyTUN, "no CAP_NET_ADMIN: run as root or grant it (setcap cap_net_admin+ep, container --cap-add NET_ADMIN)")
+		c.TUNLack = tunx.LackDenied
 		return c
 	}
 	c.TUN = true
 	if on, err := hostForwarding(false); err != nil || !on {
 		c.NoFwd4 = "IPv4 forwarding is off: enable net.ipv4.ip_forward (and route the pool to this host)"
+		c.Fwd4Lack = tunx.LackDisabled
 	}
 	if on, err := hostForwarding(true); err != nil || !on {
 		c.NoFwd6 = "IPv6 forwarding is off: enable net.ipv6.conf.all.forwarding (and route the pool to this host)"
+		c.Fwd6Lack = tunx.LackDisabled
 	}
 	return c
 }

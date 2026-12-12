@@ -344,3 +344,15 @@ func transportIndex(link uint64) (int, error) {
 	code, _, _ := proc.Call(uintptr(winip.Pointer(&link)), uintptr(winip.Pointer(&index)))
 	return int(index), winStatus(proc.Name, code)
 }
+
+func privileged() (tunx.Lack, string) {
+	var t windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_QUERY, &t); err != nil {
+		return tunx.LackDenied, "not elevated: run with administrator privileges"
+	}
+	defer func() { _ = t.Close() }()
+	if !t.IsElevated() {
+		return tunx.LackDenied, "not elevated: run with administrator privileges"
+	}
+	return tunx.LackNone, ""
+}

@@ -24,14 +24,17 @@ func detect() tunx.Caps {
 	var c tunx.Caps
 	if os.Geteuid() != 0 {
 		c.WhyTUN = append(c.WhyTUN, "not root: run with root privileges")
+		c.TUNLack = tunx.LackDenied
 		return c
 	}
 	c.TUN = true
 	if on, err := hostForwarding(false); err != nil || !on {
 		c.NoFwd4 = "IPv4 forwarding is off: enable net.inet.ip.forwarding (sysctl -w net.inet.ip.forwarding=1) and route the pool to this host"
+		c.Fwd4Lack = tunx.LackDisabled
 	}
 	if on, err := hostForwarding(true); err != nil || !on {
 		c.NoFwd6 = "IPv6 forwarding is off: enable net.inet6.ip6.forwarding (sysctl -w net.inet6.ip6.forwarding=1) and route the pool to this host"
+		c.Fwd6Lack = tunx.LackDisabled
 	}
 	return c
 }

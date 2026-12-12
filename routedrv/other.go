@@ -15,6 +15,8 @@ func supported() (bool, string) {
 	return false, "policy routing is available on Linux, macOS and 64-bit Windows (amd64 and arm64)"
 }
 
+func privileged() (tunx.Lack, string) { return tunx.LackUnsupported, "" }
+
 func guard(_ tunx.RouteConfig) (tunx.GuardFunc, error) { return nil, tunx.ErrNoDriver }
 
 func claim(_ tunx.RouteConfig) (func(), Swept, error) { return nil, Swept{}, tunx.ErrNoDriver }
