@@ -20,6 +20,7 @@ func detect() tunx.Caps {
 	var c tunx.Caps
 	if _, err := os.Stat("/dev/net/tun"); err != nil {
 		c.WhyTUN = append(c.WhyTUN, "no /dev/net/tun: load the tun module or pass the device to the container")
+		c.TUNLack = tunx.LackNoDevice
 		return c
 	}
 	if !rtnl.HasCap(rtnl.CapNetAdmin) {
