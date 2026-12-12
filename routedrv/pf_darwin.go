@@ -90,28 +90,7 @@ func flushAnchor(p *policy) (int, error) {
 		}
 	}
 	p.log.Firewall.Token = 0
-	if err = p.store.lock.Truncate(0); err != nil {
-		return count, err
-	}
-	return count, dropIdleHook()
-}
-
-// dropIdleHook removes the root hook once no tunx policy anchor holds rules.
-func dropIdleHook() error {
-	names, err := pf("-v", "-s", "Anchors")
-	if err != nil {
-		return err
-	}
-	for name := range strings.FieldsSeq(names) {
-		if !strings.HasPrefix(name, "tunx/") {
-			continue
-		}
-		rules, e := pf("-a", name, "-s", "rules")
-		if e != nil || strings.TrimSpace(rules) != "" {
-			return e
-		}
-	}
-	return removeFilterHook()
+	return count, p.store.lock.Truncate(0)
 }
 
 // The first root filter hook dispatches to tunx policies. A non-quick
@@ -253,7 +232,6 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 			return err
 		}
 	}
-	// Journal the claim first: cleanup then also removes the hook.
 	if !hasFilterHook(root) {
 		if err = installFilterHook(); err != nil {
 			return err

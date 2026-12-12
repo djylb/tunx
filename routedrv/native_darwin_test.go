@@ -77,10 +77,6 @@ func guardRemoval(t *testing.T, g tunx.Guard) func() {
 		if e != nil || strings.TrimSpace(rules) != "" {
 			t.Fatal(rules, e)
 		}
-		root, e := pf("-s", "rules")
-		if e != nil || strings.Contains(root, `"tunx/*"`) {
-			t.Fatal("stale PF hook", root, e)
-		}
 	}
 }
 
