@@ -1,18 +1,15 @@
-// Package lanlease acquires and keeps addresses for a station on an
-// exclusively owned Ethernet port. It selects SLAAC addresses from router
-// advertisements, runs ARP and IPv6 duplicate address detection, and tracks
-// DHCPv4 acquisition and renewal, router expiry and conflicts in the
-// caller's event loop.
+// Package lanlease acquires and keeps addresses on Ethernet links. It
+// supports DHCPv4 acquisition and renewal, SLAAC address selection, ARP
+// and IPv6 duplicate address detection, and router advertisement tracking.
 //
-// The package outputs leases; turning them into an address plan is up to the
-// caller. All deadlines are time.Time values. A zero ValidUntil or
-// PreferredUntil means an infinite lifetime, and a zero GatewayUntil means the
-// router is not a default router.
+// Drive DHCPClient, Monitor, Probe and RATracker from a single event loop
+// using caller-supplied times. DHCPRunner can drive DHCPClient in a separate
+// goroutine using a timeshim.Clock. The caller supplies frame I/O and
+// decides how to apply leases and routes.
 //
-// The package is a sans-IO state machine: it owns no timer or goroutine and
-// reads no clock, so it takes no timeshim.Clock. Every function and method
-// that depends on time takes the current time from the caller, which also
-// schedules wakeups from the client, monitor and probe deadlines.
+// Deadlines are absolute times. For a selected SLAAC address a zero
+// PreferredUntil or ValidUntil means an infinite lifetime. For PrefixLifetime
+// only deadlines after the current time are active.
 package lanlease
 
 import (

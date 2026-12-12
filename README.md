@@ -11,7 +11,7 @@ Go interfaces and drivers for virtual network devices, Ethernet frames, and IP r
 | `l2switch` | Learning Ethernet switch between one LAN attachment and isolated per-owner channels, with MAC limits, broadcast limits and an address policy | All |
 | `ifplan` | Reconciliation and readback for addresses and routes on one interface | All |
 | `pkt` | Ethernet and IP codecs, MTU handling, DHCPv4 codecs, ARP and IPv6 neighbor discovery | All |
-| `lanlease` | SLAAC selection, ARP and IPv6 duplicate address detection, and DHCPv4 acquisition and renewal on an Ethernet port | All |
+| `lanlease` | SLAAC selection, router and prefix lifetimes, duplicate address detection and DHCPv4 acquisition and renewal | All |
 | `linkbinding` | Versioned address offers, readback and acknowledgement between the two ends of a virtual interface | All |
 | `wgbind` | WireGuard `conn.Bind` on one explicit local address over a caller-supplied listen function | All |
 
@@ -88,9 +88,13 @@ Use `l2drv.New` with a `Config` that selects a bridge or macvlan parent. A bridg
 
 ## LAN addresses
 
-Create a DHCPv4 client with `lanlease.NewDHCP(lanlease.DHCPConfig{...})`. Supply `NextXID` for fresh transaction IDs, `OnSend` to transmit frames and `OnLease` to receive lease changes. Call `Advance(now)` to start discovery and at each nonzero `Deadline()`. Pass accepted input from `ParseReply` to `Receive(now, input)`, and call `LinkUp(now)` when frame transmission becomes available. Recheck the deadline after each event. `Close` withdraws the lease on shutdown. `FinishLease` sends a release or decline when the caller gives up an address.
+Use `lanlease.NewDHCPRunner(clock, cfg)` to run DHCPv4 in a dedicated goroutine. Supply `OnSend` and `OnLease` and call `Run(ctx)` once. The runner uses `crypto/rand` for transaction IDs unless you supply `NextXID`. From the receive loop, pass each frame to `Deliver(b, frame)` and stop processing it if consumed. The queue holds eight replies and discards new arrivals when full. Signal link availability with `LinkUp()`. Cancel the context to stop the timer and withdraw any lease. Use `FinishLease` to send a release or decline.
+
+To drive DHCPv4 in your own event loop, create a client with `lanlease.NewDHCP(lanlease.DHCPConfig{...})`. Supply `NextXID` for fresh transaction IDs, `OnSend` to transmit frames and `OnLease` to receive lease changes. Call `Advance(now)` to start discovery and at each nonzero `Deadline()`. Pass accepted input from `ParseReply` to `Receive(now, input)`, and call `LinkUp(now)` when frame transmission becomes available. Recheck the deadline after each event. `Close` withdraws the lease on shutdown. `FinishLease` sends a release or decline when the caller gives up an address.
 
 `lanlease.Monitor` keeps the addresses of one station on an exclusively owned Ethernet port. Create it with `lanlease.New` and drive it from the port's event loop: pass `DHCPClient` lease changes to `DHCP`, update `Monitor.SLAAC()` with each verified router advertisement and pass the result to `SetSLAAC`, and pass parsed neighbor frames to `Neighbor`. Call `Advance` at `Deadline` and recheck the deadline after every call. A new address is reserved and probed before `Config.OnChange` receives it; a conflict drops the candidate and declines its DHCP lease. Every method takes the current time from the caller instead of a clock. Its callbacks are `OnCheck`, `OnReserve`, `OnFinish` (which matches `DHCPClient.FinishLease` and its `lanlease.LeaseEnd`) and `OnChange`. A failed reservation closes the monitor with `ErrConflict`. `RouterSolicitation` builds the initial solicitation, and `ProbeConfig.Start` probes static addresses on its own.
+
+When the host configures IPv6 addresses itself, keep a zero-value `lanlease.RATracker` per link and serialize access. Pass verified router advertisements to `Learn` and discard any per-prefix state for the returned restarts. Use `Router` and `Prefix` to read deadlines and `OnLink` to append active routes. Pass address observations to `Record` with true for preferred addresses. A withdrawn prefix remains tracked while the host lists a matching address. After each update and at each deadline, call `Advance(now, canObserve)` and schedule its next nonzero result. With observation enabled it requests another check in one second while duplicate address detection is pending.
 
 ## Link address binding
 

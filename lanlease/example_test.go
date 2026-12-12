@@ -60,3 +60,30 @@ func Example() {
 	// leases: 192.0.2.7/24 2001:db8::ff:fe00:1/64
 	// probe frames: 3
 }
+
+func ExampleRATracker() {
+	var tracker lanlease.RATracker
+	now := time.Unix(100, 0)
+	addr := netip.MustParsePrefix("2001:db8::8/64")
+	tracker.Learn(now, pkt.RouterAdvertisement{
+		Router: netip.MustParseAddr("fe80::1"), Lifetime: time.Minute,
+		Prefixes: []pkt.PrefixInformation{{
+			Prefix: addr.Masked(), OnLink: true, Autonomous: true,
+			Preferred: 30 * time.Second, Valid: 2 * time.Minute,
+		}},
+	})
+	fmt.Println(tracker.OnLink(now, nil))
+
+	// Check again while the host is still testing the address.
+	tracker.Record(now, map[netip.Prefix]bool{addr: false}, nil)
+	next := tracker.Advance(now, true)
+	fmt.Println(next.Sub(now))
+
+	// Once preferred, the next change is deprecation.
+	tracker.Record(next, map[netip.Prefix]bool{addr: true}, nil)
+	fmt.Println(tracker.Advance(next, true).Sub(next))
+	// Output:
+	// [2001:db8::/64]
+	// 1s
+	// 29s
+}

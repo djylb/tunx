@@ -30,8 +30,18 @@ type dhcpFixture struct {
 
 func newDHCPFixture(trusted bool) *dhcpFixture {
 	f := &dhcpFixture{now: at(5000), up: true}
+	cfg := f.config()
+	if trusted {
+		cfg.TrustedIP, cfg.TrustedMAC = dhcpServerIP, dhcpServerMAC
+	}
+	f.client = NewDHCP(cfg)
+	f.client.Advance(f.now)
+	return f
+}
+
+func (f *dhcpFixture) config() DHCPConfig {
 	var xid uint32
-	cfg := DHCPConfig{
+	return DHCPConfig{
 		MAC: dhcpHostMAC,
 		NextXID: func() uint32 {
 			xid++
@@ -40,12 +50,6 @@ func newDHCPFixture(trusted bool) *dhcpFixture {
 		OnSend:  func(b []byte) bool { f.frames = append(f.frames, b); return f.up },
 		OnLease: func(l *Lease) { f.leases = append(f.leases, l) },
 	}
-	if trusted {
-		cfg.TrustedIP, cfg.TrustedMAC = dhcpServerIP, dhcpServerMAC
-	}
-	f.client = NewDHCP(cfg)
-	f.client.Advance(f.now)
-	return f
 }
 
 func dhcpFrame(t *testing.T, b []byte) pkt.Frame {

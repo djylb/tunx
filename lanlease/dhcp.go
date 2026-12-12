@@ -17,9 +17,10 @@ const (
 
 var dhcpBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
-// DHCPConfig injects DHCPv4's frame and lease callbacks. NextXID, OnSend and
-// OnLease are required. If TrustedIP is set, replies must come from that
-// server and TrustedMAC.
+// DHCPConfig injects DHCPv4's frame and lease callbacks. OnSend and OnLease
+// are required. NewDHCP also requires NextXID. NewDHCPRunner supplies a
+// default. If TrustedIP is set, replies must come from that server and
+// TrustedMAC.
 type DHCPConfig struct {
 	TrustedIP  netip.Addr
 	NextXID    func() uint32
