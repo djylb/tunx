@@ -84,7 +84,7 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	}
 	b.mu.Unlock()
 	if aborted {
-		_ = s.Close()
+		_ = sock.Close()
 		return nil, 0, net.ErrClosed
 	}
 	return []conn.ReceiveFunc{sock.receive}, ap.Port(), nil
