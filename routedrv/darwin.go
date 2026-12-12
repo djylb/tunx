@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"syscall"
 
+	"golang.org/x/net/route"
 	"golang.org/x/sys/unix"
 
 	"github.com/djylb/lifecycle/rt"
@@ -122,7 +123,8 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 	if v4 {
 		family = unix.AF_INET
 	}
-	rib, err := unix.SysctlRaw("net", unix.AF_ROUTE, 0, family, unix.NET_RT_DUMP, 0)
+	// FetchRIB probes the size again when the table grew before the copy (ENOMEM).
+	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
 	if err != nil {
 		return nil, err
 	}
