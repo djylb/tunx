@@ -22,6 +22,8 @@ var ErrAddress = errors.New("wgbind: invalid local address")
 
 // ListenFunc opens a UDP socket; network is "udp4" or "udp6" and address
 // is host:port, port 0 for any. It carries its own context.
+// On Linux, exposing syscall.Conn opts into direct batch I/O on the UDP
+// descriptor. Wrappers that need ReadFrom and WriteTo must hide it.
 type ListenFunc func(network, address string) (net.PacketConn, error)
 
 // Bind is a conn.Bind over one socket on a fixed local address.
@@ -29,7 +31,7 @@ type Bind struct {
 	listen  ListenFunc
 	local   netip.Addr
 	mu      sync.RWMutex
-	socket  net.PacketConn
+	socket  socket
 	busy    bool // an Open is listening
 	abort   bool // Close ran during that Open
 	closing bool
@@ -74,29 +76,47 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		_ = s.Close()
 		return nil, 0, ErrAddress
 	}
+	sock := newSocket(packetSocket{PacketConn: s, local: b.local})
 	b.mu.Lock()
 	aborted := b.abort
 	if !aborted {
-		b.socket = s
+		b.socket = sock
 	}
 	b.mu.Unlock()
 	if aborted {
 		_ = s.Close()
 		return nil, 0, net.ErrClosed
 	}
-	receive := func(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-		for {
-			n, from, err := s.ReadFrom(packets[0])
-			if err != nil {
-				return 0, err
-			}
-			if peer, err := b.ParseEndpoint(from.String()); err == nil {
-				sizes[0], eps[0] = n, peer
-				return 1, nil
-			}
+	return []conn.ReceiveFunc{sock.receive}, ap.Port(), nil
+}
+
+// Each Open owns its I/O state. A stale receive function or an in-flight
+// send must never follow a Close and reopen onto the next socket.
+type socket interface {
+	io.Closer
+	receive(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error)
+	send(bufs [][]byte, dst netip.AddrPort) error
+	batchSize() int
+}
+
+type packetSocket struct {
+	net.PacketConn
+	local netip.Addr
+}
+
+func (packetSocket) batchSize() int { return 1 }
+
+func (s packetSocket) receive(packets [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	for {
+		n, from, err := s.ReadFrom(packets[0])
+		if err != nil {
+			return 0, err
+		}
+		if dst, err := netip.ParseAddrPort(from.String()); err == nil {
+			sizes[0], eps[0] = n, &Endpoint{src: s.local, dst: dst}
+			return 1, nil
 		}
 	}
-	return []conn.ReceiveFunc{receive}, ap.Port(), nil
 }
 
 // Close closes the socket; an Open in progress fails with net.ErrClosed.
@@ -124,7 +144,7 @@ func (b *Bind) Close() error {
 // Send writes bufs to ep, an endpoint of this bind.
 func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	e, ok := ep.(*Endpoint)
-	if !ok {
+	if !ok || e == nil || !e.dst.IsValid() {
 		return conn.ErrWrongEndpointType
 	}
 	b.mu.RLock()
@@ -133,7 +153,11 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if s == nil {
 		return net.ErrClosed
 	}
-	to := net.UDPAddrFromAddrPort(e.dst)
+	return s.send(bufs, e.dst)
+}
+
+func (s packetSocket) send(bufs [][]byte, dst netip.AddrPort) error {
+	to := net.UDPAddrFromAddrPort(dst)
 	for _, buf := range bufs {
 		n, err := s.WriteTo(buf, to)
 		if err != nil {
@@ -155,8 +179,18 @@ func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	return &Endpoint{src: b.local, dst: dst}, nil
 }
 
-// BatchSize is 1: one packet per receive and send call.
-func (*Bind) BatchSize() int { return 1 }
+// BatchSize reports the platform maximum before Open (128 on Linux, 1
+// elsewhere). WireGuard sizes pools before opening the socket and queries
+// again when starting its receiver. A plain PacketConn reports 1 while
+// open but still accepts larger sends from those preallocated batches.
+func (b *Bind) BatchSize() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if b.socket == nil {
+		return defaultBatchSize
+	}
+	return b.socket.batchSize()
+}
 
 // SetMark supports only 0; mark sockets in the listen function instead.
 func (*Bind) SetMark(mark uint32) error {

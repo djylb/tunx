@@ -136,7 +136,45 @@ func TestSendWrongEndpoint(t *testing.T) {
 	if err := b.Send(nil, &conn.StdNetEndpoint{}); !errors.Is(err, conn.ErrWrongEndpointType) {
 		t.Fatal(err)
 	}
-	if b.SetMark(1) == nil || b.SetMark(0) != nil || b.BatchSize() != 1 {
+	if b.SetMark(1) == nil || b.SetMark(0) != nil || b.BatchSize() != defaultBatchSize {
 		t.Fatal("SetMark/BatchSize")
+	}
+}
+
+// Hide SyscallConn, as a user-space PacketConn would.
+type plainConn struct{ net.PacketConn }
+
+func TestPacketConnFallback(t *testing.T) {
+	listen := func(network, address string) (net.PacketConn, error) {
+		s, err := listenUDP(network, address)
+		return plainConn{s}, err
+	}
+	b, err := New(listen, loopback)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv, port, err := b.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = b.Close() }()
+	if got := b.BatchSize(); got != 1 {
+		t.Fatalf("plain PacketConn batch size = %d", got)
+	}
+	ep, err := b.ParseEndpoint(netip.AddrPortFrom(loopback, port).String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	bufs := [][]byte{[]byte("first"), []byte("second")}
+	if err := b.Send(bufs, ep); err != nil {
+		t.Fatal(err)
+	}
+	packets := [][]byte{make([]byte, 32)}
+	sizes, eps := make([]int, 1), make([]conn.Endpoint, 1)
+	for _, want := range bufs {
+		n, err := recv[0](packets, sizes, eps)
+		if err != nil || n != 1 || string(packets[0][:sizes[0]]) != string(want) || eps[0].DstToString() != ep.DstToString() {
+			t.Fatalf("receive = %d, %q, %v, %v", n, packets[0][:sizes[0]], eps, err)
+		}
 	}
 }
