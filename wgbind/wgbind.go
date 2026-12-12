@@ -77,14 +77,18 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return nil, 0, ErrAddress
 	}
 	sock := newSocket(packetSocket{PacketConn: s, local: b.local})
+	owned := false // set once b.socket owns sock; Close then runs via b.Close
+	defer func() {
+		if !owned {
+			_ = sock.Close()
+		}
+	}()
 	b.mu.Lock()
-	aborted := b.abort
-	if !aborted {
-		b.socket = sock
+	if !b.abort {
+		b.socket, owned = sock, true
 	}
 	b.mu.Unlock()
-	if aborted {
-		_ = sock.Close()
+	if !owned {
 		return nil, 0, net.ErrClosed
 	}
 	return []conn.ReceiveFunc{sock.receive}, ap.Port(), nil
