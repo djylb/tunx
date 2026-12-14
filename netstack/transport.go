@@ -23,7 +23,7 @@ func fullAddress(addr netip.AddrPort) (tcpip.FullAddress, tcpip.NetworkProtocolN
 		proto = ipv4.ProtocolNumber
 	}
 	return tcpip.FullAddress{
-		NIC: nicID, Addr: tcpip.AddrFromSlice(addr.Addr().AsSlice()), Port: addr.Port(),
+		NIC: nicID, Addr: addr.Addr(), Port: addr.Port(),
 	}, proto
 }
 
@@ -166,7 +166,5 @@ func (s *Stack) forwardUDP(onUDP func(Flow, net.Conn) bool) {
 }
 
 func flowOf(id stack.TransportEndpointID) Flow {
-	src, _ := netip.AddrFromSlice(id.RemoteAddress.AsSlice())
-	dst, _ := netip.AddrFromSlice(id.LocalAddress.AsSlice())
-	return Flow{Src: netip.AddrPortFrom(src, id.RemotePort), Dst: netip.AddrPortFrom(dst, id.LocalPort)}
+	return Flow{Src: id.Remote, Dst: id.Local}
 }

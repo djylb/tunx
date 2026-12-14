@@ -125,7 +125,7 @@ func (s *Stack) configure(c Config) error {
 		addr, proto := fullAddress(netip.AddrPortFrom(prefix.Addr(), 0))
 		p := tcpip.ProtocolAddress{
 			Protocol:          proto,
-			AddressWithPrefix: tcpip.AddressWithPrefix{Address: addr.Addr, PrefixLen: prefix.Bits()},
+			AddressWithPrefix: netip.PrefixFrom(addr.Addr, prefix.Bits()),
 		}
 		if err := s.ip.AddProtocolAddress(nicID, p, stack.AddressProperties{}); err != nil {
 			return fmt.Errorf("%w: address %s: %s", ErrInvalid, prefix, err)

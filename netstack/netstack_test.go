@@ -14,7 +14,6 @@ import (
 
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx"
-	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
@@ -246,7 +245,7 @@ func TestICMPEcho(t *testing.T) {
 	ip := header.IPv4(p)
 	ip.Encode(&header.IPv4Fields{
 		TotalLength: uint16(len(p)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber),
-		SrcAddr: tcpAddress(src), DstAddr: tcpAddress(dst),
+		SrcAddr: src, DstAddr: dst,
 	})
 	ip.SetChecksum(^ip.CalculateChecksum())
 	icmp := header.ICMPv4(ip.Payload())
@@ -261,12 +260,10 @@ func TestICMPEcho(t *testing.T) {
 		t.Fatalf("Read = %d, %v", n, err)
 	}
 	if icmp.Type() != header.ICMPv4EchoReply || string(icmp.Payload()) != "abc" ||
-		ip.SourceAddress() != tcpAddress(dst) || ip.DestinationAddress() != tcpAddress(src) {
+		ip.SourceAddress() != dst || ip.DestinationAddress() != src {
 		t.Fatalf("invalid echo reply %x", p)
 	}
 }
-
-func tcpAddress(a netip.Addr) tcpip.Address { return tcpip.AddrFromSlice(a.AsSlice()) }
 
 func TestCloseWithPendingTCP(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
