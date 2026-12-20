@@ -9,6 +9,7 @@ type bucket struct {
 	pps, bps   float64
 	tokP, tokB float64
 	last       time.Time
+	started    bool
 }
 
 func newBucket(pps, bps int64) bucket {
@@ -19,14 +20,17 @@ func newBucket(pps, bps int64) bucket {
 
 // allow takes one packet of n bytes at now.
 func (b *bucket) allow(now time.Time, n int) bool {
-	if !b.last.IsZero() {
+	if b.started {
 		d := now.Sub(b.last).Seconds()
 		if d > 0 {
 			b.tokP = min(b.pps, b.tokP+d*b.pps)
 			b.tokB = min(b.bps, b.tokB+d*b.bps)
+			b.last = now
 		}
+	} else {
+		b.last = now
+		b.started = true
 	}
-	b.last = now
 	if b.pps > 0 && b.tokP < 1 || b.bps > 0 && b.tokB < float64(n) {
 		return false
 	}

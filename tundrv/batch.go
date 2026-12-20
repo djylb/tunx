@@ -60,6 +60,7 @@ func newDev(d tun.Device, name string, c tunx.TunConfig) (*dev, error) {
 	}
 	x.wbuf = make([]byte, offset+maxPacket)
 	if err := x.plat.init(x, c); err != nil {
+		x.plat.close()
 		_ = closeTUN(d)
 		return nil, err
 	}

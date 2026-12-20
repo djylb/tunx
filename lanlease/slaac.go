@@ -126,7 +126,8 @@ func (s SLAAC) Update(ra pkt.RouterAdvertisement, now time.Time, o SelectOptions
 	if !unicastMAC(o.MAC) || !linkLocalRouter(ra.Router) || ra.Lifetime < 0 {
 		return s
 	}
-	if s.Address.IsValid() && live(s.ValidUntil, now) && s.Router != ra.Router {
+	replacingRouter := s.Address.IsValid() && live(s.ValidUntil, now) && s.Router != ra.Router
+	if replacingRouter && s.Gateway(now).IsValid() {
 		return s
 	}
 	sel := s
@@ -158,6 +159,10 @@ func (s SLAAC) Update(ra pkt.RouterAdvertisement, now time.Time, o SelectOptions
 		}
 	}
 	switch {
+	// The address can outlive its default router. Retain it only when
+	// the replacement has no eligible preferred address.
+	case replacingRouter && best.Address.IsValid():
+		return best
 	case sel.Address.IsValid() && live(sel.PreferredUntil, now):
 		return sel
 	case best.Address.IsValid():
