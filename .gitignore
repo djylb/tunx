@@ -3,3 +3,5 @@
 *.test
 *.exe
 .idea/
+go.work
+go.work.sum
