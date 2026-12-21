@@ -1,7 +1,7 @@
-github.com/djylb/timeshim v0.0.0-20261210142930-56de6c86212d h1:c2WWat9ebtynI9WT8zGcR0XLtJoCTgwvLvI+WF6hoFc=
-github.com/djylb/timeshim v0.0.0-20261210142930-56de6c86212d/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
-github.com/djylb/tunx v0.0.0-20261214061903-c618a0f159e9 h1:8f8YYYVjC06V1c9vsTtkVXZzRsz6zbijFpGgqui2708=
-github.com/djylb/tunx v0.0.0-20261214061903-c618a0f159e9/go.mod h1:0Vs2rIcpItL4CsP/bTbzQcbWb88oGzwpY5wRSjdtiH4=
+github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 h1:y+H0cF+IiOpbTedOh9hi22HRVXmqa3sqBdChwgFkISE=
+github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
+github.com/djylb/tunx v0.0.0-20261221041813-02fa79e5ebd3 h1:/cNhmsn3iKDXAcCq15GFL57Ga4NEq6XkGzG6Dj+4E5U=
+github.com/djylb/tunx v0.0.0-20261221041813-02fa79e5ebd3/go.mod h1:q5eyVLSbecmvuTiOQBfRxy37y23gl5e2nSCDCeU4zc8=
 github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=
 github.com/google/btree v1.1.3/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
 golang.org/x/exp v0.0.0-20261211212107-2c960c75c82f h1:9XInO3BHJ9xLpOXYWKRPBYig5uAZhDldXvhC9HDAWoY=
