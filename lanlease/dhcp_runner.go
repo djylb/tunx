@@ -75,6 +75,11 @@ func (d *DHCPRunner) Run(ctx context.Context) error {
 	defer d.client.Close()
 	defer func() { _ = d.in.Close() }()
 	var timer *timeshim.ChanTimer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	var armed time.Time
 	for ctx.Err() == nil {
 		d.client.Advance(d.clock.Now())
@@ -83,7 +88,6 @@ func (d *DHCPRunner) Run(ctx context.Context) error {
 		if !deadline.IsZero() {
 			if timer == nil {
 				timer = timeshim.NewTimerAt(d.clock, deadline)
-				defer timer.Stop()
 			} else if deadline != armed {
 				timer.ResetAt(deadline)
 			}

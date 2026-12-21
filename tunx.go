@@ -182,36 +182,36 @@ type Lack uint8
 
 // Kinds of Lack.
 const (
-	// LackNone: the facility is available.
+	// LackNone means the facility is available.
 	LackNone Lack = iota
-	// LackDenied: the process lacks the privilege (root, CAP_NET_ADMIN,
+	// LackDenied means the process lacks the privilege (root, CAP_NET_ADMIN,
 	// an elevated token); running with it fixes it.
 	LackDenied
-	// LackNoDevice: the kernel module, device node or driver is missing.
+	// LackNoDevice means the kernel module, device node or driver is missing.
 	LackNoDevice
-	// LackDisabled: a host setting turns it off (forwarding sysctl).
+	// LackDisabled means a host setting turns it off (forwarding sysctl).
 	LackDisabled
-	// LackUnsupported: this platform or build does not have it.
+	// LackUnsupported means this platform or build does not have it.
 	LackUnsupported
 )
 
 // Caps is what a driver can do on this host, each with the reasons it
 // cannot (what the user can do about it) when it cannot.
 type Caps struct {
+	// NoFwd4 and NoFwd6 say why the host does not forward that address
+	// family ("": it does); set by a driver with TUN.
+	NoFwd4, NoFwd6 string
 	// WhyTUN and WhyTAP say why TUN or TAP is false.
 	WhyTUN, WhyTAP []string
-	// TUNLack classifies WhyTUN (LackNone when TUN); Fwd4Lack and
-	// Fwd6Lack classify NoFwd4 and NoFwd6.
-	TUNLack, Fwd4Lack, Fwd6Lack Lack
 	// Attach are the attachments that work here; WhyAttach why the
 	// others do not, AttachWarn caveats of working ones (a wireless
 	// macvlan parent).
 	Attach     []Attach
 	WhyAttach  []string
 	AttachWarn []string
-	// NoFwd4 and NoFwd6 say why the host does not forward that address
-	// family ("": it does); set by a driver with TUN.
-	NoFwd4, NoFwd6 string
+	// TUNLack classifies WhyTUN (LackNone when TUN); Fwd4Lack and
+	// Fwd6Lack classify NoFwd4 and NoFwd6.
+	TUNLack, Fwd4Lack, Fwd6Lack Lack
 	// TUN: L3 devices can be opened; TAP: L2 devices of the driver's
 	// own can be opened.
 	TUN, TAP bool
