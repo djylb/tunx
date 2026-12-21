@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"unsafe"
@@ -14,6 +15,32 @@ import (
 
 	"github.com/djylb/tunx"
 )
+
+func TestWindowsDNSReadback(t *testing.T) {
+	system := netip.AddrFrom16([16]byte{0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 1})
+	v4 := netip.MustParseAddr("192.0.2.53")
+	v6 := netip.MustParseAddr("2001:db8::53")
+	for _, tc := range []struct {
+		name                  string
+		configured, effective []netip.Addr
+		want                  []netip.Addr
+		conflict              bool
+	}{
+		{name: "built-in only", effective: []netip.Addr{system}},
+		{name: "explicit built-in", configured: []netip.Addr{system}, effective: []netip.Addr{system}, want: []netip.Addr{system}},
+		{name: "both families", configured: []netip.Addr{v4, v6}, effective: []netip.Addr{v4, v6, system}, want: []netip.Addr{v4, v6}},
+		{name: "unclaimed effective IPv4", effective: []netip.Addr{v4, system}, want: []netip.Addr{v4}},
+		{name: "unclaimed effective IPv6", effective: []netip.Addr{v6, system}, want: []netip.Addr{v6}},
+		{name: "unexpected effective DNS", configured: []netip.Addr{system}, effective: []netip.Addr{v6}, conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := trackedWindowsDNS(tc.configured, tc.effective)
+			if errors.Is(err, errExternalWindowsDNS) != tc.conflict || !slices.Equal(got, tc.want) {
+				t.Fatalf("readback differs: %v", err)
+			}
+		})
+	}
+}
 
 func TestWindowsSockaddr(t *testing.T) {
 	var b [28]byte

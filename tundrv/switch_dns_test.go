@@ -3,25 +3,39 @@
 package tundrv
 
 import (
+	"crypto/rand"
+	"net"
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/djylb/tunx"
 )
 
+func switchTestName(suffix string) string {
+	if prefix := os.Getenv("TUNX_SWITCH_TEST_PREFIX"); prefix != "" {
+		return prefix + "-" + suffix
+	}
+	return "tx-" + strings.ToLower(rand.Text()[:12])
+}
+
 func TestSwitchDNS(t *testing.T) {
 	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
 		t.Skip("needs a disposable host with a per-interface resolver")
 	}
-	device, err := new(Driver).OpenTUN(tunx.TunConfig{Name: "tun%d", MTU: 1400})
+	name := switchTestName("dns")
+	device, err := new(Driver).OpenTUN(tunx.TunConfig{Name: name, MTU: 1400})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() {
 		if err := device.Close(); err != nil {
 			t.Error(err)
+		}
+		if _, err := net.InterfaceByName(name); err == nil {
+			t.Error("test interface still present")
 		}
 	}()
 	sw := device.(tunx.Switcher)

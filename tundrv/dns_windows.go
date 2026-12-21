@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 
 	"github.com/djylb/tunx/internal/winip"
 )
@@ -52,10 +53,19 @@ func writeDNS(id windows.GUID, settings *dnsSettings) error {
 	return nil
 }
 
-func (p *platform) DNS() ([]netip.Addr, error) {
+func (p *platform) dnsInterface() (windows.GUID, error) {
+	var id windows.GUID
 	if err := setInterfaceDNS.Find(); err != nil {
-		return nil, errors.Join(errors.ErrUnsupported, err)
+		return id, errors.Join(errors.ErrUnsupported, err)
 	}
+	code, _, _ := dnsGUID.Call(uintptr(winip.Pointer(&p.luid)), uintptr(winip.Pointer(&id)))
+	if code != 0 {
+		return id, windows.Errno(code)
+	}
+	return id, nil
+}
+
+func (p *platform) effectiveDNS() ([]netip.Addr, error) {
 	size := uint32(15000)
 	for {
 		buf := make([]byte, size)
@@ -89,32 +99,178 @@ func (p *platform) DNS() ([]netip.Addr, error) {
 	}
 }
 
-func familyDNS(servers []netip.Addr, v6 bool) []string {
-	var out []string
+func dnsRegistryPath(service string, id windows.GUID) string {
+	return `SYSTEM\CurrentControlSet\Services\` + service + `\Parameters\Interfaces\` + id.String()
+}
+
+var errExternalWindowsDNS = errors.New("servers managed outside tunx")
+
+// Read the static settings which SetInterfaceDnsSettings writes. Profile
+// and DHCP options belong to other owners, even if their values are
+// identical to the resolver's built-in defaults or currently shadowed.
+func configuredDNS(id windows.GUID) ([]netip.Addr, error) {
+	if err := checkWindowsDNSPolicy(); err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for i, service := range []string{"Tcpip", "Tcpip6"} {
+		key, err := registry.OpenKey(registry.LOCAL_MACHINE, dnsRegistryPath(service, id), registry.QUERY_VALUE)
+		if errors.Is(err, registry.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		servers, err := readDNSRegistry(key, i == 1)
+		if err = errors.Join(err, key.Close()); err != nil {
+			return nil, err
+		}
+		out = append(out, servers...)
+	}
+	return out, nil
+}
+
+func checkWindowsDNSPolicy() error {
+	// The DNSClient NameServer policy applies to every connection.
+	const path = `SOFTWARE\Policies\Microsoft\Windows NT\DNSClient`
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	present, err := hasDNSOption(key, "NameServer")
+	if present {
+		err = errExternalWindowsDNS
+	}
+	return errors.Join(err, key.Close())
+}
+
+func hasDNSOption(key registry.Key, name string) (bool, error) {
+	n, typ, err := key.GetValue(name, nil)
+	if errors.Is(err, registry.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	switch typ {
+	case registry.SZ, registry.EXPAND_SZ:
+		raw, _, err := key.GetStringValue(name)
+		return strings.TrimSpace(raw) != "", err
+	case registry.MULTI_SZ:
+		values, _, err := key.GetStringsValue(name)
+		return slices.ContainsFunc(values, func(s string) bool { return strings.TrimSpace(s) != "" }), err
+	default:
+		return n != 0, nil
+	}
+}
+
+func readDNSRegistry(key registry.Key, v6 bool) ([]netip.Addr, error) {
+	for _, name := range []string{"ProfileNameServer", "DhcpNameServer", "Dhcpv6DNSServers"} {
+		present, err := hasDNSOption(key, name)
+		if err != nil {
+			return nil, err
+		}
+		if present {
+			return nil, errExternalWindowsDNS
+		}
+	}
+	raw, _, err := key.GetStringValue("NameServer")
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for field := range strings.FieldsSeq(strings.ReplaceAll(raw, ",", " ")) {
+		a, err := netip.ParseAddr(field)
+		if err != nil || a.Unmap().Is6() != v6 {
+			return nil, errExternalWindowsDNS
+		}
+		out = append(out, a.Unmap())
+	}
+	return out, nil
+}
+
+// Windows lists these built-in IPv6 resolvers even without interface DNS
+// configuration. Recognize them only in the effective list.
+func systemDNSFallback(a netip.Addr) bool {
+	if !a.Is6() {
+		return false
+	}
+	b := a.As16()
+	return b[15] >= 1 && b[15] <= 3 &&
+		b == [16]byte{0xfe, 0xc0, 0, 0, 0, 0, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, b[15]}
+}
+
+func (p *platform) DNS() ([]netip.Addr, error) {
+	id, err := p.dnsInterface()
+	if err != nil {
+		return nil, err
+	}
+	configured, err := configuredDNS(id)
+	if err != nil {
+		return nil, err
+	}
+	effective, err := p.effectiveDNS()
+	if err != nil {
+		return nil, err
+	}
+	return trackedWindowsDNS(configured, effective)
+}
+
+func trackedWindowsDNS(configured, effective []netip.Addr) ([]netip.Addr, error) {
+	var out []netip.Addr
+	for _, v6 := range []bool{false, true} {
+		static := familyDNS(configured, v6)
+		active := familyDNS(effective, v6)
+		active = slices.DeleteFunc(active, func(a netip.Addr) bool {
+			return systemDNSFallback(a) && !slices.Contains(static, a)
+		})
+		if len(static) == 0 {
+			out = append(out, active...)
+			continue
+		}
+		if len(active) != 0 && !slices.Equal(active, static) {
+			return nil, errExternalWindowsDNS
+		}
+		out = append(out, static...)
+	}
+	return out, nil
+}
+
+func familyDNS(servers []netip.Addr, v6 bool) []netip.Addr {
+	var out []netip.Addr
 	for _, a := range servers {
 		if a.Is6() == v6 {
-			out = append(out, a.String())
+			out = append(out, a)
 		}
 	}
 	return out
 }
 
 func (p *platform) SetDNS(servers []netip.Addr) error {
-	current, err := p.DNS()
+	id, err := p.dnsInterface()
 	if err != nil {
 		return err
 	}
-	var id windows.GUID
-	code, _, _ := dnsGUID.Call(uintptr(winip.Pointer(&p.luid)), uintptr(winip.Pointer(&id)))
-	if code != 0 {
-		return windows.Errno(code)
+	current, err := configuredDNS(id)
+	if err != nil {
+		return err
 	}
 	for _, v6 := range []bool{false, true} {
 		ips := familyDNS(servers, v6)
 		if slices.Equal(ips, familyDNS(current, v6)) {
 			continue
 		}
-		names, err := windows.UTF16PtrFromString(strings.Join(ips, ","))
+		var values []string
+		for _, a := range ips {
+			values = append(values, a.String())
+		}
+		names, err := windows.UTF16PtrFromString(strings.Join(values, ","))
 		if err != nil {
 			return err
 		}
