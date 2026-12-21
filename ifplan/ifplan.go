@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -35,10 +36,13 @@ type Observed struct {
 
 // State is what was set on the interface. The zero value is empty.
 type State struct {
-	version uint64
-	mu      sync.Mutex
-	addrs   []netip.Prefix
-	routes  []tunx.Route
+	closed, dnsDirty bool
+	version          uint64
+	sources          map[string]tunx.Plan
+	dns              []netip.Addr
+	mu               sync.Mutex
+	addrs            []netip.Prefix
+	routes           []tunx.Route
 }
 
 // Owned returns exactly the entries this driver still owns, including a
@@ -59,8 +63,14 @@ func (s *State) Owned() (addrs, routes []netip.Prefix) {
 func (s *State) Set(o Ops, version uint64, addrs []netip.Prefix, routes []tunx.Route) (tunx.Applied, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return tunx.Applied{}, net.ErrClosed
+	}
 	if version == 0 || version < s.version {
 		return tunx.Applied{}, tunx.ErrStaleVersion
+	}
+	if len(s.sources) != 0 || s.dnsDirty {
+		return tunx.Applied{}, errors.New("tunx: withdraw active sources with Switch before Configure")
 	}
 	if err := prefixes.Validate(addrs); err != nil {
 		return tunx.Applied{}, err
@@ -235,14 +245,17 @@ func (s *State) ReadConfig(o Ops) (addrs []netip.Prefix, routes []tunx.Route, er
 	return addrs, routes, nil
 }
 
+func validRoute(r tunx.Route) bool {
+	return r.Dst.IsValid() && (!r.Src.IsValid() || (r.Src.Is4() == r.Dst.Addr().Is4() && validHost(r.Src)))
+}
+
 // NormalizeRoutes validates the plan before mutation. Equal duplicate routes
 // are harmless; two requested sources for one destination are ambiguous.
 func NormalizeRoutes(routes []tunx.Route) ([]tunx.Route, error) {
 	var out []tunx.Route
 	seen := make(map[netip.Prefix]netip.Addr, len(routes))
 	for _, r := range routes {
-		if !r.Dst.IsValid() || (r.Src.IsValid() &&
-			(r.Src.Is4() != r.Dst.Addr().Is4() || r.Src.IsUnspecified() || r.Src.IsMulticast() || r.Src.Zone() != "" || r.Src.Is4In6())) {
+		if !validRoute(r) {
 			return nil, errors.New("tunx: invalid route destination or preferred source")
 		}
 		r.Dst = r.Dst.Masked()

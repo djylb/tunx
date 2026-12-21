@@ -60,9 +60,7 @@ func newDev(d tun.Device, name string, c tunx.TunConfig) (*dev, error) {
 	}
 	x.wbuf = make([]byte, offset+maxPacket)
 	if err := x.plat.init(x, c); err != nil {
-		x.plat.close()
-		_ = closeTUN(d)
-		return nil, err
+		return nil, errors.Join(err, x.plat.close(), closeTUN(d))
 	}
 	return x, nil
 }
@@ -176,7 +174,7 @@ func (x *dev) SetMTU(mtu int) error {
 func (x *dev) Layer() tunx.Layer     { return tunx.L3 }
 func (x *dev) MAC() net.HardwareAddr { return nil }
 func (x *dev) Name() string          { return x.name }
-func (x *dev) Close() error          { x.plat.close(); return closeTUN(x.d) }
+func (x *dev) Close() error          { return errors.Join(x.plat.close(), closeTUN(x.d)) }
 
 // Interface changes, including repeated MTU changes, can fill the
 // device notification queue even when the packet reader is idle.

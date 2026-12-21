@@ -44,7 +44,10 @@ func detect() tunx.Caps {
 func (dr *Driver) create(c tunx.TunConfig) (tun.Device, error) { return tun.CreateTUN(c.Name, c.MTU) }
 
 // platform holds what Configure set on the interface.
-type platform struct{ conf rtnl.IfConfig }
+type platform struct {
+	conf  rtnl.IfConfig
+	netns os.FileInfo
+}
 
 // init brings the interface up (MTU set by CreateTUN).
 func (p *platform) init(x *dev, _ tunx.TunConfig) error {
@@ -53,13 +56,22 @@ func (p *platform) init(x *dev, _ tunx.TunConfig) error {
 		return err
 	}
 	p.conf.Index = ifi.Index
+	p.netns, _ = os.Stat("/proc/thread-self/ns/net")
 	if err := p.conf.Bind(); err != nil {
 		return err
 	}
+	p.conf.PromoteSecondaries(ifi.Name)
 	return rtnl.LinkUp(ifi.Index)
 }
 
-func (p *platform) close() { p.conf.Close() }
+func (p *platform) close() error {
+	defer p.conf.Close()
+	return p.conf.ClosePlan(p)
+}
+
+func (x *dev) Switch(version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
+	return x.plat.conf.Switch(&x.plat, version, plans...)
+}
 
 // Configure sets exactly addrs and routes on this interface (and only on
 // it).

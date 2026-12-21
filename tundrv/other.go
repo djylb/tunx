@@ -19,6 +19,6 @@ type platform struct{}
 
 func (*platform) init(*dev, tunx.TunConfig) error { return nil }
 
-func (*platform) close() {}
+func (*platform) close() error { return nil }
 
 func (*platform) setMTU(int) error { return tunx.ErrNoDriver }

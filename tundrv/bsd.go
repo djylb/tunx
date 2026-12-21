@@ -73,6 +73,10 @@ func (p *platform) configure(version uint64, addrs []netip.Prefix, routes []tunx
 	if err := ifplan.CheckNoPreferredSource(routes); err != nil {
 		return tunx.Applied{}, err
 	}
+	return p.plan.Set(bsdOps{p: p}, version, addrs, bsdRoutes(addrs, routes))
+}
+
+func bsdRoutes(addrs []netip.Prefix, routes []tunx.Route) []tunx.Route {
 	// Adding an IPv6 alias installs its connected prefix in the kernel.
 	// Point-to-point IPv4 addresses need an explicit network route.
 	var onLink []netip.Prefix
@@ -81,11 +85,14 @@ func (p *platform) configure(version uint64, addrs []netip.Prefix, routes []tunx
 			onLink = append(onLink, a)
 		}
 	}
-	return p.plan.Set(bsdOps{p: p}, version, addrs, ifplan.OnLink(onLink, routes))
+	return ifplan.OnLink(onLink, routes)
 }
 
 // bsdOps are the ifplan operations on one TUN.
-type bsdOps struct{ p *platform }
+type bsdOps struct {
+	p         *platform
+	addrFlags int32
+}
 
 // Inspect reads the interface by index. The IPv6 ioctl returns flags from
 // SIOCGIFAFLAG_IN6 in the same union in which the caller passed sockaddr_in6.
@@ -212,7 +219,7 @@ type in6Aliasreq struct {
 	addr   unix.RawSockaddrInet6
 	_      unix.RawSockaddrInet6 // ifra_dstaddr: unused (no peer address)
 	mask   unix.RawSockaddrInet6
-	_      int32           // ifra_flags
+	flags  int32           // ifra_flags
 	_      lifetimeSeconds // ifra_lifetime.ia6t_expire
 	_      lifetimeSeconds // ifra_lifetime.ia6t_preferred
 	vltime uint32
@@ -274,7 +281,7 @@ func (o bsdOps) addrIoctl(a netip.Prefix, add bool) error {
 		copy(r.name[:], o.p.name)
 		return ioctl(fd, siocDIFADDRIn6, &r)
 	}
-	r := in6Aliasreq{addr: sa6(addr), mask: sa6(mask(a)), vltime: nd6InfiniteLifetime, pltime: nd6InfiniteLifetime}
+	r := in6Aliasreq{flags: o.addrFlags, addr: sa6(addr), mask: sa6(mask(a)), vltime: nd6InfiniteLifetime, pltime: nd6InfiniteLifetime}
 	copy(r.name[:], o.p.name)
 	return addIPv6(fd, &r)
 }

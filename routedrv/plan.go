@@ -8,57 +8,6 @@ import (
 	"github.com/djylb/tunx/internal/prefixes"
 )
 
-// Native tables have no throw route. Walk only branches containing a policy
-// boundary, emitting the CIDRs that remain after longest-prefix selection.
-type branch struct {
-	child             [2]*branch
-	via, throw, local bool
-}
-
-func (b *branch) at(p netip.Prefix) *branch {
-	addr := p.Addr().AsSlice()
-	node := b
-	for i := range p.Bits() {
-		bit := addr[i/8] >> (7 - i%8) & 1
-		if node.child[bit] == nil {
-			node.child[bit] = new(branch)
-		}
-		node = node.child[bit]
-	}
-	return node
-}
-
-func children(p netip.Prefix) (netip.Prefix, netip.Prefix) {
-	bits := p.Bits()
-	b := p.Addr().AsSlice()
-	b[bits/8] |= 0x80 >> (bits % 8)
-	a, _ := netip.AddrFromSlice(b)
-	return netip.PrefixFrom(p.Addr(), bits+1), netip.PrefixFrom(a, bits+1)
-}
-
-func (b *branch) emit(p netip.Prefix, via bool, out *[]netip.Prefix) {
-	if b != nil {
-		if b.local {
-			return
-		}
-		via = (via || b.via) && !b.throw
-		if b.child[0] != nil || b.child[1] != nil {
-			l, r := children(p)
-			b.child[0].emit(l, via, out)
-			b.child[1].emit(r, via, out)
-			return
-		}
-	}
-	if via {
-		if p.Bits() == 0 {
-			l, r := children(p)
-			*out = append(*out, l, r)
-		} else {
-			*out = append(*out, p)
-		}
-	}
-}
-
 type routePlan struct {
 	via, throw []netip.Prefix
 	gw4, gw6   netip.Addr
@@ -86,20 +35,20 @@ func newPlan(via, throw []netip.Prefix, gw4, gw6 netip.Addr) (routePlan, error) 
 }
 
 func (p routePlan) destinations(v4 bool, locals, reserved []netip.Prefix, tunnelLocal bool) (out, overlap []netip.Prefix, err error) {
-	root := new(branch)
+	root := new(prefixes.Tree)
 	for _, v := range p.via {
 		if v.Addr().Is4() == v4 {
-			root.at(v).via = true
+			root.At(v).Via = true
 		}
 	}
 	for _, t := range p.throw {
 		if t.Addr().Is4() == v4 {
-			root.at(t).throw = true
+			root.At(t).Throw = true
 		}
 	}
 	for _, d := range reserved {
 		if d.Addr().Is4() == v4 {
-			root.at(d).local = true
+			root.At(d).Local = true
 		}
 	}
 	for _, l := range locals {
@@ -111,15 +60,15 @@ func (p routePlan) destinations(v4 bool, locals, reserved []netip.Prefix, tunnel
 				continue
 			}
 			if !tunnelLocal {
-				root.at(l).local = true
+				root.At(l).Local = true
 				overlap = append(overlap, l)
 			} else if v.Bits() <= l.Bits() {
 				// Win against the native route by longest prefix. An exact
 				// foreign host route cannot be displaced exclusively.
-				node := root.at(l)
+				node := root.At(l)
 				if l.Bits() < l.Addr().BitLen() {
-					if node.child[0] == nil {
-						node.child[0] = new(branch)
+					if node.Child[0] == nil {
+						node.Child[0] = new(prefixes.Tree)
 					}
 				}
 			}
@@ -129,7 +78,7 @@ func (p routePlan) destinations(v4 bool, locals, reserved []netip.Prefix, tunnel
 	if v4 {
 		zero = netip.IPv4Unspecified()
 	}
-	root.emit(netip.PrefixFrom(zero, 0), false, &out)
+	root.Emit(netip.PrefixFrom(zero, 0), false, &out)
 	if tunnelLocal {
 		for _, l := range locals {
 			if l.Bits() == l.Addr().BitLen() && slices.Contains(out, l) {

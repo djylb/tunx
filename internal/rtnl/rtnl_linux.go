@@ -217,9 +217,10 @@ func DelLink(index int) error {
 type IfConfig struct {
 	Index int
 
-	mu   sync.Mutex
-	fd   int // a netlink socket of the interface's namespace; 0: one per request
-	plan ifplan.State
+	mu           sync.Mutex
+	fd           int // a netlink socket of the interface's namespace; 0: one per request
+	plan         ifplan.State
+	promotionErr error
 }
 
 // Bind keeps a netlink socket opened now, in the calling thread's network
@@ -295,6 +296,28 @@ func (c *IfConfig) Set(version uint64, addrs []netip.Prefix, routes []tunx.Route
 	return c.plan.Set(ifOps{fd: c.fd, index: c.Index}, version, addrs, routes)
 }
 
+// PromoteSecondaries prevents Linux from deleting all IPv4 aliases on
+// removal of their primary address. A read-only procfs only prevents
+// switches that actually require this setting.
+func (c *IfConfig) PromoteSecondaries(name string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.promotionErr = SetIfSysctl("ipv4", name, "promote_secondaries", "1")
+}
+
+// Switch uses the bound socket throughout the commit and rollback.
+func (c *IfConfig) Switch(dns ifplan.DNSOps, version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd <= 0 {
+		return tunx.Applied{}, net.ErrClosed
+	}
+	return c.plan.Switch(ifOps{fd: c.fd, index: c.Index, promotionErr: c.promotionErr}, dns, version, plans...)
+}
+
+// ClosePlan releases DNS while the interface is still present.
+func (c *IfConfig) ClosePlan(dns ifplan.DNSOps) error { return c.plan.Close(dns) }
+
 // ReadConfig verifies this interface's addresses and exact owned routes.
 func (c *IfConfig) ReadConfig() ([]netip.Prefix, []tunx.Route, error) {
 	c.mu.Lock()
@@ -323,14 +346,41 @@ func (c *IfConfig) AddressStates() (map[netip.Prefix]bool, error) {
 }
 
 // ifOps are the rtnetlink operations of ifplan on one interface.
-type ifOps struct{ fd, index int }
+type ifOps struct {
+	fd, index    int
+	promotionErr error
+}
+
+func (o ifOps) checkAliases(a netip.Prefix) error {
+	if o.promotionErr == nil || !a.Addr().Is4() || a.Bits() == 32 {
+		return nil
+	}
+	addrs, err := inspectAddrs(o.fd, o.index)
+	if err != nil {
+		return err
+	}
+	for other := range addrs {
+		if other != a && other.Masked() == a.Masked() {
+			return o.promotionErr
+		}
+	}
+	return nil
+}
 
 func (o ifOps) AddAddr(a netip.Prefix) error {
+	if err := o.checkAliases(a); err != nil {
+		return err
+	}
 	return addrReq(o.fd, unix.RTM_NEWADDR, o.index, a)
 }
-func (o ifOps) DelAddr(a netip.Prefix) error { return addrReq(o.fd, unix.RTM_DELADDR, o.index, a) }
-func (o ifOps) AddRoute(r tunx.Route) error  { return routeReq(o.fd, unix.RTM_NEWROUTE, o.index, r) }
-func (o ifOps) DelRoute(r tunx.Route) error  { return routeReq(o.fd, unix.RTM_DELROUTE, o.index, r) }
+func (o ifOps) DelAddr(a netip.Prefix) error {
+	if err := o.checkAliases(a); err != nil {
+		return err
+	}
+	return addrReq(o.fd, unix.RTM_DELADDR, o.index, a)
+}
+func (o ifOps) AddRoute(r tunx.Route) error { return routeReq(o.fd, unix.RTM_NEWROUTE, o.index, r) }
+func (o ifOps) DelRoute(r tunx.Route) error { return routeReq(o.fd, unix.RTM_DELROUTE, o.index, r) }
 
 func family(a netip.Addr) uint8 {
 	if a.Is4() {
@@ -369,18 +419,29 @@ func addrReq(fd int, typ uint16, index int, a netip.Prefix) error {
 	return requestOn(fd, typ, flags, msgBytes(&m), attrs)
 }
 
+func (o ifOps) ReplaceRoute(r tunx.Route) error {
+	// Only an observed owned route can enter this path. Omit CREATE
+	// so a vanished route is reported to the transaction.
+	return sendRoute(o.fd, unix.RTM_NEWROUTE, unix.NLM_F_REPLACE, o.index, r)
+}
+
 func routeReq(fd int, typ uint16, index int, route tunx.Route) error {
+	var flags uint16
+	if typ == unix.RTM_NEWROUTE {
+		flags = unix.NLM_F_CREATE | unix.NLM_F_EXCL
+	}
+	return sendRoute(fd, typ, flags, index, route)
+}
+
+func sendRoute(fd int, typ, flags uint16, index int, route tunx.Route) error {
 	r := route.Dst
 	m := unix.RtMsg{Family: family(r.Addr()), Dst_len: uint8(r.Bits()), Table: unix.RT_TABLE_MAIN,
 		Protocol: unix.RTPROT_STATIC, Scope: unix.RT_SCOPE_LINK, Type: unix.RTN_UNICAST}
 	attrs := attr(nil, unix.RTA_DST, r.Addr().AsSlice())
 	attrs = attrU32(attrs, unix.RTA_OIF, uint32(index))
-	flags := uint16(unix.NLM_F_ACK)
+	flags |= unix.NLM_F_ACK
 	if route.Src.IsValid() {
 		attrs = attr(attrs, unix.RTA_PREFSRC, route.Src.AsSlice())
-	}
-	if typ == unix.RTM_NEWROUTE {
-		flags |= unix.NLM_F_CREATE | unix.NLM_F_EXCL
 	}
 	return requestOn(fd, typ, flags, msgBytes(&m), attrs)
 }

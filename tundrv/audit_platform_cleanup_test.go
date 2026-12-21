@@ -33,10 +33,11 @@ func (p *platform) init(*dev, tunx.TunConfig) error {
 	return auditInitFailure
 }
 
-func (p *platform) close() {
+func (p *platform) close() error {
 	if p.control != nil {
-		_ = p.control.Close()
+		return p.control.Close()
 	}
+	return nil
 }
 
 func (*platform) setMTU(int) error { return nil }

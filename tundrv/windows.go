@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unsafe"
@@ -345,7 +346,20 @@ func (x *dev) MTU() int {
 }
 
 // close: Windows removes the adapter's addresses and routes with it.
-func (p *platform) close() {}
+func (p *platform) close() error { return p.plan.Close(p) }
+
+func (x *dev) Switch(version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
+	plans = slices.Clone(plans)
+	for i, p := range plans {
+		// Windows stores the two ordered lists independently.
+		plans[i].DNS = slices.Clone(p.DNS)
+		slices.SortStableFunc(plans[i].DNS, func(a, b netip.Addr) int { return a.BitLen() - b.BitLen() })
+		if err := ifplan.CheckNoPreferredSource(p.Routes); err != nil {
+			return tunx.Applied{}, err
+		}
+	}
+	return x.plat.plan.Switch(winOps{luid: x.plat.luid}, &x.plat, version, plans...)
+}
 
 // Configure sets exactly addrs and routes on this adapter (and only on
 // it).

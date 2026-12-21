@@ -96,7 +96,7 @@ func bridgeTUN(src, dst tunx.BatchDevice, seen *batchObservation) error {
 	}
 }
 
-func batchTCP(t testing.TB, offload bool, run func(client, server net.Conn) error) batchObservationResult {
+func batchTCP(t testing.TB, offload bool, run func(d *dev, client, server net.Conn) error) batchObservationResult {
 	t.Helper()
 	local := netip.MustParseAddr("192.0.2.1")
 	remote := netip.MustParseAddr("192.0.2.2")
@@ -165,7 +165,7 @@ func batchTCP(t testing.TB, offload bool, run func(client, server net.Conn) erro
 			return err
 		}
 		defer func() { _ = server.Close() }()
-		return run(client, server)
+		return run(clientDev, client, server)
 	})
 	return batchObservationResult{gso: seen.gso.Load(), gro: seen.gro.Load()}
 }
@@ -193,7 +193,7 @@ func TestBatchTCPInNetns(t *testing.T) {
 		offload bool
 	}{{"raw", false}, {"segmentation", true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := batchTCP(t, tc.offload, func(client, server net.Conn) error {
+			got := batchTCP(t, tc.offload, func(_ *dev, client, server net.Conn) error {
 				if err := transferBatchTCP(client, server, payload, received); err != nil {
 					return err
 				}
@@ -216,7 +216,7 @@ func BenchmarkBatchTCPInNetns(b *testing.B) {
 			received := make([]byte, len(payload))
 			b.SetBytes(int64(len(payload)))
 			b.ReportAllocs()
-			batchTCP(b, tc.offload, func(client, server net.Conn) error {
+			batchTCP(b, tc.offload, func(_ *dev, client, server net.Conn) error {
 				for b.Loop() {
 					if err := transferBatchTCP(client, server, payload, received); err != nil {
 						return err

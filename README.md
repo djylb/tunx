@@ -56,6 +56,87 @@ Pass a `[]tunx.Route` for the routes. Each route has a destination `Dst` and an 
 
 A Linux policy router also implements `tunx.SourceRouter`. Use `SetSourceRoutes` to specify sources for its device routes. `Router.Routes` reports the verified entries and policy rules.
 
+## Switch a live TUN plan
+
+On Linux, macOS and Windows, a device from `tundrv.Driver.OpenTUN` implements
+`tunx.Switcher`. Keep the device, packet pumps and sockets open. Use a stable
+source name for each connection sharing the device. For example, pass the
+local network prefixes to keep on the host when the LAN switch is on.
+
+```go
+func update(dev tunx.Device, version uint64, addr netip.Prefix,
+    via, local []netip.Prefix, dns []netip.Addr, keepLAN bool) error {
+    sw, ok := dev.(tunx.Switcher)
+    if !ok {
+        return errors.ErrUnsupported
+    }
+    p := tunx.Plan{
+        Source:    "work",
+        Addresses: []netip.Prefix{addr},
+        Routes:    tunx.DirectRoutes(via),
+        DNS:       dns,
+    }
+    if keepLAN {
+        p.Exclude = local
+    }
+    _, err := sw.Switch(version, p)
+    return err
+}
+```
+
+Each plan replaces that source's complete contribution. Omitted sources
+stay in effect. Submit several plans together to transfer ownership in one
+commit, for example `sw.Switch(version, tunx.Plan{Source: "work"}, home)`
+withdraws work and installs home. Name a source only once per call. Use one
+increasing version sequence per device, starting at 1. Retry a failed switch
+with the same version. The first switch replaces any previous `Configure`
+plan. Withdraw all sources before using `Configure` again.
+
+Identical addresses and routes remain until their last source withdraws.
+Exclusions subtract all matching destinations from that source's direct
+routes. The driver splits the default route into more specific prefixes so
+the host default stays installed. Supply the current local ranges again
+when the LAN changes. The separate `Router`, transport exceptions and
+egress guard retain their own policies. An exclusion only removes coverage
+from this interface plan.
+
+Different masks for the same address, preferred sources for the same
+destination, withdrawal of an address still required as a preferred
+source, incompatible DNS lists, and exclusions that overlap another
+source's effective route or a connected subnet produce a
+`*tunx.ConflictError` before any change. Inspect `Source`, `Other` and
+`Item` and resubmit the affected sources together. Use `ifplan.Merge` to
+preview a complete set of sources or build a plan for a platform-owned VPN.
+
+### Commit and rollback
+
+All three systems expose separate operations for addresses, routes and
+DNS. The driver serializes commits, adds and verifies new paths, updates
+DNS, then removes obsolete routes and addresses. It verifies both families
+before publishing the source plans. The kernel and other processes can
+observe intermediate states. Existing connections can keep using retained
+addresses and paths throughout the switch. Withdrawing a connection's own
+address or changing its reachability can still end that connection.
+
+An operation or readback failure runs the recorded inverses in reverse
+order and verifies restoration. The result has both versions zero on
+failure. Use `errors.AsType[*tunx.SwitchError](err)` to inspect `Operation`
+and `Err`. A non-nil `Rollback` means restoration failed or could not be
+verified. Reconcile with a fresh switch before relying on the old state.
+On success both fields of `Applied` equal the submitted version.
+
+| Platform | Interface and routes | DNS servers |
+| --- | --- | --- |
+| Linux | Namespace-bound rtnetlink, with native replacement for a preferred-source change. The TUN enables IPv4 secondary promotion to support changing addresses in one subnet. | systemd-resolved link API on the system bus. The daemon must share the TUN network namespace and its namespace must be readable through procfs. |
+| macOS | Address ioctls and the routing socket on the existing utun | A supplemental resolver in the SystemConfiguration dynamic store via `scutil` |
+| Windows | IP Helper on the existing Wintun adapter | `SetInterfaceDnsSettings` on Windows 10 build 19041 or newer, preserving server order within each address family |
+
+DNS is optional. Plans without DNS on a device with no managed servers
+need no resolver service. Nonempty lists must agree across sources. The
+driver refuses to overwrite a pre-existing server list, clears its own
+servers on final withdrawal or close, and leaves resolver selection to the
+OS. Supply routes to reach the servers if needed.
+
 ## Adopt an open TUN descriptor
 
 On Linux, macOS, FreeBSD and OpenBSD, `tundrv.Driver` supports the optional `tunx.TUNFDOpener` interface. Pass a descriptor from the process or service that configured the interface.
@@ -179,6 +260,20 @@ listener := net.ListenConfig{Control: control}
 The complete claim, guard, router and dialer lifetime is shown in the [router example](routedrv/example_test.go).
 
 ## Tests
+
+Build the privileged switch tests on Linux and run the live TCP and
+preferred-source cases in private network namespaces.
+
+```sh
+go test -race -tags integration -c -o tundrv.test ./tundrv
+sudo ./tundrv.test -test.v -test.timeout=30s -test.run '^TestSwitch(LiveTCP|PreferredSource)$'
+```
+
+To exercise real DNS changes, use a disposable system with a running
+systemd-resolved in the test namespace. Run
+`sudo env TUNX_PRIVILEGED_CI=1 ./tundrv.test -test.v -test.timeout=30s -test.run '^TestSwitchDNS$'`.
+The same build tag and environment variable enable the DNS test on
+elevated macOS and Windows runners.
 
 Run `go test -race -timeout=120s ./...`. Linux tests that create devices or modify routing tables create private network namespaces. To exercise these paths, run with namespace privileges, network administration capabilities and access to the TUN device. The elevated routing CI job runs on disposable macOS and Windows runners. It exercises device creation, route readback and repair, guard replacement and cleanup after process exit. The privileged routing test requires `TUNX_PRIVILEGED_CI=1`. CI runs the FreeBSD and OpenBSD tests inside native virtual machines, including the privileged TUN tests. To run those tests on either BSD, build with `go test -c -o tundrv.test ./tundrv` and run `sudo ./tundrv.test -test.v -test.timeout=90s`.
 
