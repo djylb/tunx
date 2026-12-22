@@ -7,7 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
-	"strings"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -67,56 +67,61 @@ func connectStacks(t *testing.T, a, b *Stack) {
 func TestStackTransport(t *testing.T) {
 	for _, pair := range [][2]string{{"192.0.2.1/24", "192.0.2.2/24"}, {"2001:db8::1/64", "2001:db8::2/64"}} {
 		t.Run(pair[0], func(t *testing.T) {
-			a := openStack(t, Config{Addrs: []netip.Prefix{netip.MustParsePrefix(pair[0])}})
-			local := netip.MustParsePrefix(pair[1])
-			b := openStack(t, Config{Addrs: []netip.Prefix{local}})
-			connectStacks(t, a, b)
-			dst := netip.AddrPortFrom(local.Addr(), 12345)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			l, err := b.ListenTCP(dst)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = l.Close() }()
-			c, err := a.DialContext(ctx, "tcp", dst.String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = c.Close() }()
-			peer, err := l.Accept()
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = peer.Close() }()
-			checkStream(t, c, peer)
-			checkStream(t, peer, c)
+			synctest.Test(t, func(t *testing.T) {
+				a := openStack(t, Config{Addrs: []netip.Prefix{netip.MustParsePrefix(pair[0])}})
+				local := netip.MustParsePrefix(pair[1])
+				b := openStack(t, Config{Addrs: []netip.Prefix{local}})
+				connectStacks(t, a, b)
+				dst := netip.AddrPortFrom(local.Addr(), 12345)
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				l, err := b.ListenTCP(dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = l.Close() }()
+				c, err := a.DialContext(ctx, "tcp", dst.String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = c.Close() }()
+				peer, err := l.Accept()
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = peer.Close() }()
+				checkNotifier(t, c)
+				checkNotifier(t, peer)
+				checkStream(t, c, peer)
+				checkStream(t, peer, c)
 
-			udp, err := b.ListenUDP(dst)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = udp.Close() }()
-			client, err := a.DialContext(ctx, "udp", dst.String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = client.Close() }()
-			if _, err = client.Write([]byte("datagram")); err != nil {
-				t.Fatal(err)
-			}
-			var p [64]byte
-			n, addr, err := udp.ReadFrom(p[:])
-			if err != nil || string(p[:n]) != "datagram" {
-				t.Fatalf("ReadFrom = %q, %v", p[:n], err)
-			}
-			if _, err := udp.WriteTo(p[:n], addr); err != nil {
-				t.Fatal(err)
-			}
-			n, err = client.Read(p[:])
-			if err != nil || string(p[:n]) != "datagram" {
-				t.Fatalf("Read = %q, %v", p[:n], err)
-			}
+				udp, err := b.ListenUDP(dst)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = udp.Close() }()
+				client, err := a.DialContext(ctx, "udp", dst.String())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = client.Close() }()
+				checkNotifier(t, client)
+				if _, err = client.Write([]byte("datagram")); err != nil {
+					t.Fatal(err)
+				}
+				var p [64]byte
+				n, addr, err := udp.ReadFrom(p[:])
+				if err != nil || string(p[:n]) != "datagram" {
+					t.Fatalf("ReadFrom = %q, %v", p[:n], err)
+				}
+				if _, err := udp.WriteTo(p[:n], addr); err != nil {
+					t.Fatal(err)
+				}
+				n, err = client.Read(p[:])
+				if err != nil || string(p[:n]) != "datagram" {
+					t.Fatalf("Read = %q, %v", p[:n], err)
+				}
+			})
 		})
 	}
 }
@@ -135,56 +140,127 @@ func checkStream(t *testing.T, from, to net.Conn) {
 
 func TestForwardTCP(t *testing.T) {
 	for _, accept := range []bool{true, false} {
-		t.Run(map[bool]string{true: "accept", false: "reset"}[accept], func(t *testing.T) {
-			type result struct {
-				conn net.Conn
-				flow Flow
-			}
-			seen := make(chan result, 1)
-			src := netip.MustParsePrefix("192.0.2.1/24")
-			// The requested destination is not assigned to the receiving stack.
-			dst := netip.MustParseAddrPort("198.51.100.9:8080")
-			a := openStack(t, Config{Addrs: []netip.Prefix{src}})
-			b := openStack(t, Config{OnTCP: func(flow Flow, conn net.Conn) bool {
-				seen <- result{conn: conn, flow: flow}
-				return accept
-			}})
-			connectStacks(t, a, b)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			client, dialErr := a.DialContext(ctx, "tcp4", dst.String())
-			if dialErr != nil && accept {
-				t.Fatal(dialErr)
-			}
-			var got result
-			select {
-			case got = <-seen:
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			if got.flow.Dst != dst || got.flow.Src.Addr() != src.Addr() || got.flow.Src.Port() == 0 {
-				t.Fatalf("unexpected flow %v", got.flow)
-			}
-			if client != nil {
-				defer func() { _ = client.Close() }()
-				if got.flow.Src != netip.MustParseAddrPort(client.LocalAddr().String()) {
-					t.Fatalf("unexpected source %v", got.flow.Src)
+		t.Run(map[bool]string{true: "accept", false: "refuse"}[accept], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				src := netip.MustParsePrefix("192.0.2.1/24")
+				dst := netip.MustParseAddrPort("198.51.100.9:8080")
+				a := openStack(t, Config{Addrs: []netip.Prefix{src}})
+				seen := make(chan *TCPRequest, 1)
+				accepted := make(chan net.Conn, 1)
+				decide := make(chan struct{})
+				b := openStack(t, Config{OnTCP: func(r *TCPRequest) {
+					seen <- r
+					<-decide
+					if !accept {
+						if err := r.Refuse(true); err != nil {
+							t.Error(err)
+						}
+						return
+					}
+					c, err := r.Accept()
+					if err != nil {
+						t.Error(err)
+					}
+					accepted <- c
+				}})
+				result := startDial(t, a, dst)
+				syn := readPacket(t, a)
+				for range 4 {
+					inject(t, b, syn)
 				}
-			}
-			if accept {
-				defer func() { _ = got.conn.Close() }()
-				checkStream(t, got.conn, client)
-				return
-			}
-			resetErr := dialErr
-			if client != nil {
-				var p [1]byte
-				_, resetErr = client.Read(p[:])
-			}
-			if resetErr == nil || !strings.Contains(resetErr.Error(), "connection reset by peer") {
-				t.Fatalf("expected a reset, got %v", resetErr)
-			}
+				synctest.Wait()
+				if b.link.NumQueued() != 0 || len(seen) != 1 {
+					t.Fatalf("before decision: packets=%d requests=%d", b.link.NumQueued(), len(seen))
+				}
+				r := <-seen
+				if r.Flow.Dst != dst || r.Flow.Src.Addr() != src.Addr() || !bytes.Equal(r.Packet, syn) {
+					t.Fatalf("wrong opening %v %x", r.Flow, r.Packet)
+				}
+				clear(syn)
+				if r.Packet[0] != 0x45 {
+					t.Fatal("packet aliases Write")
+				}
+				connectStacks(t, a, b)
+				close(decide)
+				res := <-result
+				if !accept {
+					if res.conn != nil || res.err == nil {
+						t.Fatalf("refusal returned %+v", res)
+					}
+				} else {
+					if res.err != nil {
+						t.Fatal(res.err)
+					}
+					peer := <-accepted
+					defer func() { _ = peer.Close(); _ = res.conn.Close() }()
+					checkNotifier(t, peer)
+					for _, pair := range [][2]net.Conn{{res.conn, peer}, {peer, res.conn}} {
+						dstReader := pair[1].(readNotifier)
+						ready := make(chan struct{}, 1)
+						stop := dstReader.NotifyReadable(func() { ready <- struct{}{} })
+						if _, err := pair[0].Write([]byte("stream")); err != nil {
+							t.Fatal(err)
+						}
+						<-ready
+						buf := make([]byte, 32)
+						if n, err := dstReader.TryRead(buf); err != nil || string(buf[:n]) != "stream" || stop() {
+							t.Fatalf("notified read: %d %v", n, err)
+						}
+						dstReader.NotifyReadable(func() { ready <- struct{}{} })
+						if err := pair[0].(interface{ CloseWrite() error }).CloseWrite(); err != nil {
+							t.Fatal(err)
+						}
+						<-ready
+						if _, err := dstReader.TryRead(buf); err != io.EOF {
+							t.Fatalf("half close: %v", err)
+						}
+					}
+				}
+				checkDone(t, r)
+			})
 		})
+	}
+}
+
+type dialResult struct {
+	conn net.Conn
+	err  error
+}
+
+func startDial(t *testing.T, s *Stack, dst netip.AddrPort) <-chan dialResult {
+	t.Helper()
+	ch := make(chan dialResult, 1)
+	go func() { c, err := s.DialContext(t.Context(), "tcp", dst.String()); ch <- dialResult{c, err} }()
+	return ch
+}
+
+func readPacket(t *testing.T, s *Stack) []byte {
+	t.Helper()
+	buf := make([]byte, s.MTU())
+	n, err := s.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return buf[:n]
+}
+
+func inject(t *testing.T, s *Stack, p []byte) {
+	t.Helper()
+	if _, err := s.Write(p); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkDone(t *testing.T, r *TCPRequest) {
+	t.Helper()
+	if r.Context().Err() == nil {
+		t.Error("request still active")
+	}
+	if c, err := r.Accept(); c != nil || !errors.Is(err, ErrRequestDone) {
+		t.Errorf("late accept = %v %v", c, err)
+	}
+	if err := r.Refuse(true); !errors.Is(err, ErrRequestDone) {
+		t.Errorf("late refusal = %v", err)
 	}
 }
 
@@ -214,8 +290,10 @@ func TestStackClockAndClose(t *testing.T) {
 	if !ok || why != "" {
 		t.Fatalf("Supported = %t, %q", ok, why)
 	}
-	if _, err := New(Config{MTU: -1}); !errors.Is(err, ErrInvalid) {
-		t.Fatal(err)
+	for _, cfg := range []Config{{MTU: -1}, {MaxPendingTCP: -1}, {TCPRequestTimeout: -1}} {
+		if _, err := New(cfg); !errors.Is(err, ErrInvalid) {
+			t.Fatal(err)
+		}
 	}
 	var d tunx.Device = openStack(t, Config{QueueSize: 2})
 	if d.Layer() != tunx.L3 || d.MAC() != nil || d.MTU() != 1500 {
@@ -271,9 +349,11 @@ func TestCloseWithPendingTCP(t *testing.T) {
 		local := netip.MustParsePrefix("192.0.2.1/24")
 		peer := netip.MustParseAddrPort("198.51.100.2:8080")
 		a := openStack(t, Config{Clock: clock, Addrs: []netip.Prefix{local}})
-		b := openStack(t, Config{Clock: clock, OnTCP: func(Flow, net.Conn) bool {
-			t.Error("incomplete handshake reached callback")
-			return false
+		b := openStack(t, Config{Clock: clock, OnTCP: func(r *TCPRequest) {
+			if c, err := r.Accept(); err == nil {
+				_ = c.Close()
+				t.Error("incomplete handshake succeeded")
+			}
 		}})
 		result := make(chan error, 1)
 		go func() {
@@ -310,48 +390,240 @@ func TestCloseWithPendingTCP(t *testing.T) {
 func TestForwardUDP(t *testing.T) {
 	for _, pair := range [][2]string{{"192.0.2.1/24", "198.51.100.9:53"}, {"2001:db8::1/64", "[2001:db8:1::9]:53"}} {
 		t.Run(pair[0], func(t *testing.T) {
-			src := netip.MustParsePrefix(pair[0])
-			// The requested destination is not assigned to the receiving stack.
-			dst := netip.MustParseAddrPort(pair[1])
-			seen := make(chan Flow, 1)
-			a := openStack(t, Config{Addrs: []netip.Prefix{src}})
-			b := openStack(t, Config{OnUDP: func(flow Flow, conn net.Conn) bool {
-				seen <- flow
-				go func() {
-					defer func() { _ = conn.Close() }()
-					var p [64]byte
-					n, err := conn.Read(p[:])
-					if err == nil {
-						_, _ = conn.Write(p[:n])
-					}
-				}()
-				return true
-			}})
-			connectStacks(t, a, b)
-			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer cancel()
-			client, err := a.DialContext(ctx, "udp", dst.String())
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer func() { _ = client.Close() }()
-			if _, err = client.Write([]byte("datagram")); err != nil {
-				t.Fatal(err)
-			}
-			select {
-			case flow := <-seen:
-				if flow.Dst != dst || flow.Src != netip.MustParseAddrPort(client.LocalAddr().String()) {
-					t.Fatalf("unexpected flow %v", flow)
+			synctest.Test(t, func(t *testing.T) {
+				src := netip.MustParsePrefix(pair[0])
+				// The requested destination is not assigned to the receiving stack.
+				dst := netip.MustParseAddrPort(pair[1])
+				seen := make(chan *UDPRequest, 1)
+				a := openStack(t, Config{Addrs: []netip.Prefix{src}})
+				b := openStack(t, Config{OnUDP: func(r *UDPRequest) bool { seen <- r; return true }})
+				client, err := a.DialContext(t.Context(), "udp", dst.String())
+				if err != nil {
+					t.Fatal(err)
 				}
-			case <-ctx.Done():
-				t.Fatal(ctx.Err())
-			}
-			_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
-			var p [64]byte
-			n, err := client.Read(p[:])
-			if err != nil || string(p[:n]) != "datagram" {
-				t.Fatalf("Read = %q, %v", p[:n], err)
-			}
+				defer func() { _ = client.Close() }()
+				checkNotifier(t, client)
+				if _, err = client.Write([]byte("datagram")); err != nil {
+					t.Fatal(err)
+				}
+				packet := readPacket(t, a)
+				inject(t, b, packet)
+				r := <-seen
+				defer func() { _ = r.Conn.Close() }()
+				if r.Flow.Dst != dst || r.Flow.Src != netip.MustParseAddrPort(client.LocalAddr().String()) || !bytes.Equal(packet, r.Packet) {
+					t.Fatalf("unexpected UDP request %v %x", r.Flow, r.Packet)
+				}
+				clear(packet)
+				checkNotifier(t, r.Conn)
+				notify := r.Conn.(readNotifier)
+				ready := make(chan struct{}, 1)
+				stop := notify.NotifyReadable(func() { ready <- struct{}{} })
+				<-ready
+				var p [64]byte
+				n, err := notify.TryRead(p[:])
+				if err != nil || string(p[:n]) != "datagram" || stop() {
+					t.Fatalf("queued read = %q, %v", p[:n], err)
+				}
+				if _, err = r.Conn.Write(p[:n]); err != nil {
+					t.Fatal(err)
+				}
+				inject(t, a, readPacket(t, b))
+				n, err = client.Read(p[:])
+				if err != nil || string(p[:n]) != "datagram" {
+					t.Fatalf("Read = %q, %v", p[:n], err)
+				}
+			})
+		})
+	}
+}
+
+type readNotifier interface {
+	TryRead(p []byte) (int, error)
+	NotifyReadable(f func()) func() bool
+}
+
+func checkNotifier(t *testing.T, c net.Conn) {
+	t.Helper()
+	if _, ok := c.(readNotifier); !ok {
+		t.Errorf("%T does not implement readNotifier", c)
+	}
+}
+
+func TestPendingTCP(t *testing.T) {
+	for _, action := range []string{"abort", "close", "return", "timeout", "drop", "race"} {
+		t.Run(action, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				clk := timeshim.NewFake(time.Unix(42, 0))
+				src := netip.MustParsePrefix("192.0.2.1/24")
+				dst := netip.MustParseAddrPort("198.51.100.9:8080")
+				a := openStack(t, Config{Clock: clk, Addrs: []netip.Prefix{src}})
+				seen := make(chan *TCPRequest, 2)
+				dialer := openStack(t, Config{Clock: clk, Addrs: []netip.Prefix{src}})
+				canceled := make(chan error, 2)
+				b := openStack(t, Config{Clock: clk, MaxPendingTCP: 1, TCPRequestTimeout: time.Minute, OnTCP: func(r *TCPRequest) {
+					seen <- r
+					if action == "abort" || action == "close" {
+						_, err := dialer.DialContext(r.Context(), "tcp", r.Flow.Dst.String())
+						canceled <- err
+					} else if action != "return" {
+						<-r.Context().Done()
+					}
+				}})
+				_ = startDial(t, a, dst)
+				syn := readPacket(t, a)
+				inject(t, b, syn)
+				r := <-seen
+				if action != "return" {
+					_ = startDial(t, a, netip.AddrPortFrom(dst.Addr(), 8081))
+					second := readPacket(t, a)
+					inject(t, b, second)
+					synctest.Wait()
+					if len(seen) != 0 || b.link.NumQueued() != 0 {
+						t.Fatal("overflow not dropped")
+					}
+					switch action {
+					case "abort":
+						ip := header.IPv4(syn)
+						seg := header.TCP(ip.Payload())
+						seg.SetFlags(uint8(header.TCPFlagRst))
+						seg.SetSequenceNumber(seg.SequenceNumber() + 1)
+						seg.SetChecksum(0)
+						seg.SetChecksum(^seg.CalculateChecksum(header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(seg)))))
+						seg.SetChecksum(seg.Checksum() ^ 1)
+						inject(t, b, syn)
+						if r.Context().Err() != nil {
+							t.Fatal("bad checksum aborted dial")
+						}
+						seg.SetChecksum(seg.Checksum() ^ 1)
+						inject(t, b, syn)
+					case "close":
+						_ = b.Close()
+					case "timeout":
+						clk.Advance(time.Minute)
+					case "drop":
+						if err := r.Refuse(false); err != nil {
+							t.Fatal(err)
+						}
+					case "race":
+						ch := make(chan error, 2)
+						for range 2 {
+							go func() { ch <- r.Refuse(false) }()
+						}
+						x, y := <-ch, <-ch
+						if x != nil {
+							x, y = y, x
+						}
+						if x != nil || !errors.Is(y, ErrRequestDone) {
+							t.Errorf("concurrent refusals: %v %v", x, y)
+						}
+					}
+					synctest.Wait()
+					if action == "abort" || action == "close" {
+						if err := <-canceled; !errors.Is(err, context.Canceled) {
+							t.Fatalf("pending dial = %v", err)
+						}
+					}
+					if action != "close" {
+						inject(t, b, second)
+						synctest.Wait()
+						if len(seen) != 1 {
+							t.Fatal("slot not released")
+						}
+					}
+				}
+				synctest.Wait()
+				checkDone(t, r)
+				if b.link.NumQueued() != 0 {
+					t.Fatal("unexpected response")
+				}
+			})
+		})
+	}
+}
+
+func TestNotifyReadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := openStack(t, Config{Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}})
+		c, err := s.DialContext(t.Context(), "udp", "192.0.2.2:53")
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := c.(readNotifier)
+		var wb interface{ WouldBlock() bool }
+		buf := make([]byte, 32)
+		if _, err := n.TryRead(buf); !errors.As(err, &wb) || !wb.WouldBlock() {
+			t.Fatal(err)
+		}
+		ch := make(chan struct{}, 2)
+		notify := func() { ch <- struct{}{} }
+		stop := n.NotifyReadable(notify)
+		if !stop() || stop() {
+			t.Fatal("stop not idempotent")
+		}
+		stop = n.NotifyReadable(notify)
+		_ = c.SetReadDeadline(time.Now().Add(time.Second))
+		<-ch
+		if _, err := n.TryRead(buf); !errors.Is(err, os.ErrDeadlineExceeded) || stop() {
+			t.Fatalf("deadline: %v", err)
+		}
+		_ = c.SetReadDeadline(time.Time{})
+		n.NotifyReadable(notify)
+		_ = c.Close()
+		synctest.Wait()
+		if len(ch) != 1 {
+			t.Fatalf("close notifications %d", len(ch))
+		}
+	})
+}
+
+func TestTargetDialFailure(t *testing.T) {
+	for _, timeout := range []bool{true, false} {
+		t.Run(map[bool]string{true: "timeout", false: "refusal"}[timeout], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local := netip.MustParsePrefix("192.0.2.1/24")
+				remote := netip.MustParsePrefix("192.0.2.2/24")
+				dst := netip.AddrPortFrom(remote.Addr(), 80)
+				client := openStack(t, Config{Addrs: []netip.Prefix{local}})
+				dialer := openStack(t, Config{Addrs: []netip.Prefix{local}})
+				if !timeout {
+					connectStacks(t, dialer, openStack(t, Config{Addrs: []netip.Prefix{remote}}))
+				}
+				failed := make(chan error, 1)
+				proxy := openStack(t, Config{OnTCP: func(r *TCPRequest) {
+					ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+					defer cancel()
+					target, err := dialer.DialContext(ctx, "tcp", r.Flow.Dst.String())
+					if target != nil {
+						_ = target.Close()
+						t.Error("unexpected target connection")
+					}
+					failed <- err
+					if err := r.Refuse(!timeout); err != nil {
+						t.Error(err)
+					}
+				}})
+				dial := startDial(t, client, dst)
+				inject(t, proxy, readPacket(t, client))
+				if err := <-failed; err == nil || errors.Is(err, context.DeadlineExceeded) != timeout {
+					t.Fatalf("target dial: %v", err)
+				}
+				synctest.Wait()
+				if timeout {
+					if proxy.link.NumQueued() != 0 {
+						t.Fatal("silent refusal sent a packet")
+					}
+					_ = client.Close()
+				} else {
+					reply := readPacket(t, proxy)
+					if !header.TCP(header.IPv4(reply).Payload()).Flags().Contains(header.TCPFlagRst) {
+						t.Fatal("expected reset")
+					}
+					inject(t, client, reply)
+				}
+				if res := <-dial; res.conn != nil || res.err == nil {
+					t.Fatalf("client connected: %v", res)
+				}
+			})
 		})
 	}
 }

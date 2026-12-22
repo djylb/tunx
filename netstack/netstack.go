@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx"
@@ -35,12 +36,20 @@ var ErrInvalid = errors.New("netstack: invalid configuration")
 // and an outbound queue of 256 packets.
 type Config struct {
 	Clock timeshim.Clock
-	// OnTCP and OnUDP terminate injected flows to destinations that no
-	// listener holds; see New.
-	OnTCP func(flow Flow, conn net.Conn) bool
-	OnUDP func(flow Flow, conn net.Conn) bool
-	Addrs []netip.Prefix
-	MTU   int
+	// OnTCP receives the opening SYN before any SYN-ACK. Decide before
+	// returning. Returning without a decision silently drops the request.
+	OnTCP func(*TCPRequest)
+	// OnUDP receives the first datagram and its connected socket. Return
+	// true to keep the socket, false to close it.
+	OnUDP func(*UDPRequest) bool
+	// MaxPendingTCP bounds unanswered requests including handshakes in
+	// progress. Zero uses 1024. Excess SYNs are silently dropped.
+	MaxPendingTCP int
+	// TCPRequestTimeout bounds the time from the first SYN to the decision.
+	// Zero uses 30 seconds. Retransmissions do not extend this interval.
+	TCPRequestTimeout time.Duration
+	Addrs             []netip.Prefix
+	MTU               int
 	// QueueSize sets the number of packets held for Read. A full queue drops
 	// packets. Zero uses the default.
 	QueueSize int
@@ -53,6 +62,8 @@ type Flow struct{ Src, Dst netip.AddrPort }
 // outbound packets. Create a stack with New.
 type Stack struct {
 	ip          *stack.Stack
+	tcp         *tcpForwarder
+	clock       timeshim.Clock
 	link        *channel.Endpoint
 	done        chan struct{}
 	cancelDials map[<-chan struct{}]context.CancelFunc
@@ -69,18 +80,19 @@ func Supported() (ok bool, why string) { return true, "" }
 
 // New creates a stack without opening host interfaces or sockets.
 //
-// OnTCP, if set, terminates injected TCP connections to any destination
-// that no listener holds. It runs after the handshake. OnUDP, if set,
-// terminates injected UDP flows the same way: conn is connected to the
-// flow's peer, sends from its destination, and receives the flow's first
-// datagram. The stack does not time UDP flows out; the callback closes conn
-// when the flow goes idle. Both callbacks run on their own goroutines,
-// possibly concurrently with each other. A true result transfers
-// ownership of conn to the callback; a false result resets a TCP
-// connection and closes a UDP flow. The stack terminates every flow
-// injected to it, so a caller that proxies only some flows injects only
-// their packets.
+// OnTCP and OnUDP handle injected flows to any destination without a
+// matching listener. Inject only the packets to be handled. Callbacks run
+// concurrently on their own goroutines. Close does not wait for callbacks.
 func New(c Config) (*Stack, error) {
+	if c.MaxPendingTCP < 0 || c.TCPRequestTimeout < 0 {
+		return nil, fmt.Errorf("%w: negative TCP request limit or timeout", ErrInvalid)
+	}
+	if c.MaxPendingTCP == 0 {
+		c.MaxPendingTCP = 1024
+	}
+	if c.TCPRequestTimeout == 0 {
+		c.TCPRequestTimeout = 30 * time.Second
+	}
 	if c.MTU == 0 {
 		c.MTU = 1500
 	}
@@ -97,6 +109,7 @@ func New(c Config) (*Stack, error) {
 	}
 	clock := timeshim.Or(c.Clock)
 	s := &Stack{
+		clock:       clock,
 		done:        make(chan struct{}),
 		cancelDials: make(map[<-chan struct{}]context.CancelFunc),
 		link:        channel.New(c.QueueSize, uint32(c.MTU), ""),
@@ -145,7 +158,7 @@ func (s *Stack) configure(c Config) error {
 		return fmt.Errorf("netstack: send from foreign destinations: %s", err)
 	}
 	if c.OnTCP != nil {
-		s.forwardTCP(c.OnTCP)
+		s.forwardTCP(c)
 	}
 	if c.OnUDP != nil {
 		s.forwardUDP(c.OnUDP)
@@ -218,6 +231,9 @@ func (s *Stack) Close() error {
 		s.link.Close()
 		s.dials.Wait()
 		_ = s.ip.RemoveNIC(nicID)
+		if s.tcp != nil {
+			s.tcp.close()
+		}
 		s.ip.Destroy()
 	})
 	return nil

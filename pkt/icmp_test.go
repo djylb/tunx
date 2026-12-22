@@ -1,6 +1,7 @@
 package pkt_test
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"net/netip"
@@ -13,47 +14,39 @@ func udp(from, to netip.Addr, n int) []byte {
 	return pkt.UDPPacket(netip.AddrPortFrom(from, 4000), netip.AddrPortFrom(to, 53), make([]byte, n))
 }
 
-func TestUnreachableIPv4(t *testing.T) {
-	orig := udp(addr4A, addr4B, 100)
-	reply := pkt.Unreachable(orig)
-	h, ok := pkt.ParseIP(reply)
-	if !ok || h.Proto != pkt.ProtoICMP || h.Src != addr4B || h.Dst != addr4A {
-		t.Fatalf("reply header %+v, %v: want ICMP from the original destination to its source", h, ok)
+func TestUnreachable(t *testing.T) {
+	for _, tc := range []struct {
+		reason pkt.UnreachableReason
+		v4, v6 byte
+	}{
+		{pkt.HostUnreachable, 1, 3},
+		{pkt.NetworkUnreachable, 0, 0},
+		{pkt.PortUnreachable, 3, 4},
+		{pkt.AdministrativelyProhibited, 13, 1},
+	} {
+		for _, n := range []int{0, 101, 3000} {
+			for _, fam := range []struct {
+				a, b          netip.Addr
+				offset, limit int
+				typ, code     byte
+			}{
+				{addr4A, addr4B, 20, 576, 3, tc.v4},
+				{addr6A, addr6B, 40, 1280, 1, tc.v6},
+			} {
+				orig := udp(fam.a, fam.b, n)
+				padded := append(bytes.Clone(orig), 1, 2, 3)
+				reply := pkt.Unreachable(padded, tc.reason)
+				h, ok := pkt.ParseIP(reply)
+				r, valid := pkt.ParseRouted(reply)
+				if !ok || !valid || h.Src != fam.b || h.Dst != fam.a || reply[fam.offset] != fam.typ || reply[fam.offset+1] != fam.code ||
+					!bytes.Equal(r.Quote, orig[:min(len(orig), fam.limit-fam.offset-8)]) || !bytes.Equal(orig, padded[:len(orig)]) {
+					t.Errorf("reason %d, source %s, payload %d: invalid reply %x", tc.reason, fam.a, n, reply)
+				}
+			}
+		}
 	}
-	icmp := reply[20:]
-	if icmp[0] != 3 || icmp[1] != 0 {
-		t.Errorf("type %d code %d, want destination network unreachable (3/0)", icmp[0], icmp[1])
-	}
-	if pkt.Checksum(icmp, 0) != 0 || pkt.Checksum(reply[:20], 0) != 0 {
-		t.Error("reply checksums are invalid")
-	}
-	if got := string(icmp[8:]); got != string(orig[:28]) {
-		t.Errorf("quote is %d bytes, want the original IP header and 8 bytes", len(icmp)-8)
-	}
-	if len(pkt.Unreachable(udp(addr4A, addr4B, 0))) != 20+8+28 {
-		t.Error("a packet with an 8 byte transport header is quoted completely")
-	}
-}
-
-func TestUnreachableIPv6(t *testing.T) {
-	orig := udp(addr6A, addr6B, 100)
-	reply := pkt.Unreachable(orig)
-	h, ok := pkt.ParseIP(reply)
-	if !ok || h.Proto != pkt.ProtoICMPv6 || h.Src != addr6B || h.Dst != addr6A {
-		t.Fatalf("reply header %+v, %v: want ICMPv6 from the original destination to its source", h, ok)
-	}
-	icmp := reply[40:]
-	if icmp[0] != 1 || icmp[1] != 0 {
-		t.Errorf("type %d code %d, want no route to destination (1/0)", icmp[0], icmp[1])
-	}
-	if pkt.Checksum(icmp, pkt.Pseudo6(h.Src, h.Dst, pkt.ProtoICMPv6, len(icmp))) != 0 {
-		t.Error("reply checksum is invalid")
-	}
-	if string(icmp[8:]) != string(orig) {
-		t.Error("a small packet is quoted completely")
-	}
-	if got := len(pkt.Unreachable(udp(addr6A, addr6B, 3000))); got != 1280 {
-		t.Errorf("reply to a large packet is %d bytes, want the IPv6 minimum MTU 1280", got)
+	if pkt.Unreachable(udp(addr4A, addr4B, 0), 255) != nil {
+		t.Fatal("unknown reason accepted")
 	}
 }
 
@@ -78,7 +71,16 @@ func TestUnreachableRefusals(t *testing.T) {
 		want bool // an error is sent
 	}{
 		{"IPv4 echo request", icmp4(8, 8), true},
+		{"IPv4 broadcast", udp(addr4A, netip.MustParseAddr("255.255.255.255"), 0), false},
+		{"IPv6 unspecified source", udp(netip.IPv6Unspecified(), addr6B, 0), false},
+		{"IPv6 non-first fragment", pkt.IPv6Packet(addr6A, addr6B, 44, []byte{17, 0, 0, 8, 0, 0, 0, 0}), false},
+		{"IPv6 ICMP after options", pkt.IPv6Packet(addr6A, addr6B, 60, []byte{58, 0, 0, 0, 0, 0, 0, 0, 1}), false},
 		{"IPv4 ICMP error", icmp4(3, 8), false},
+		{"IPv4 source quench", icmp4(4, 8), false},
+		{"IPv4 redirect", icmp4(5, 8), false},
+		{"IPv4 parameter problem", icmp4(12, 8), false},
+		{"IPv6 ICMP after authentication", pkt.IPv6Packet(addr6A, addr6B, 51, []byte{58, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), false},
+		{"IPv6 nested fragment headers", pkt.IPv6Packet(addr6A, addr6B, 44, []byte{44, 0, 0, 8, 0, 0, 0, 0, 17, 0, 0, 0, 0, 0, 0, 0}), false},
 		{"IPv4 time exceeded", icmp4(11, 8), false},
 		{"IPv4 ICMP without a message", icmp4(0, 0), false},
 		{"IPv4 non-first fragment", frag, false},
@@ -96,7 +98,7 @@ func TestUnreachableRefusals(t *testing.T) {
 		{"empty", nil, false},
 		{"not IP", []byte{0x10, 0, 0}, false},
 	} {
-		if got := pkt.Unreachable(c.in) != nil; got != c.want {
+		if got := pkt.Unreachable(c.in, pkt.HostUnreachable) != nil; got != c.want {
 			t.Errorf("%s: error sent = %v, want %v", c.name, got, c.want)
 		}
 	}
@@ -104,7 +106,7 @@ func TestUnreachableRefusals(t *testing.T) {
 
 func ExampleUnreachable() {
 	packet := pkt.UDPPacket(netip.MustParseAddrPort("192.0.2.10:4000"), netip.MustParseAddrPort("198.51.100.20:53"), []byte("query"))
-	reply := pkt.Unreachable(packet)
+	reply := pkt.Unreachable(packet, pkt.NetworkUnreachable)
 	h, _ := pkt.ParseIP(reply)
 	fmt.Printf("ICMP type %d from %s to %s\n", reply[20], h.Src, h.Dst)
 	// Output: ICMP type 3 from 198.51.100.20 to 192.0.2.10
@@ -138,28 +140,6 @@ func ExampleUnsolicitedNA() {
 	n, ok := pkt.ParseNeighbor(frame)
 	fmt.Println(ok, n.Reply, n.Target)
 	// Output: true true 2001:db8::1
-}
-
-func TestProhibited(t *testing.T) {
-	for _, c := range []struct {
-		in        []byte
-		typ, code byte
-		off       int
-	}{
-		{udp(addr4A, addr4B, 10), 3, 13, 20},
-		{udp(addr6A, addr6B, 10), 1, 1, 40},
-	} {
-		reply := pkt.Prohibited(c.in)
-		if len(reply) <= c.off || reply[c.off] != c.typ || reply[c.off+1] != c.code {
-			t.Errorf("reply %x: want type %d code %d", reply, c.typ, c.code)
-		}
-	}
-	// A non-first IPv6 fragment (fragment header with a non-zero offset).
-	frag := make([]byte, 16)
-	frag[0], frag[3] = pkt.ProtoUDP, 8
-	if pkt.Prohibited(pkt.IPv6Packet(addr6A, addr6B, 44, frag)) != nil {
-		t.Error("a non-first IPv6 fragment is answered")
-	}
 }
 
 // tcpSeg builds a TCP segment from a:1000 to b:80 with flags, sequence

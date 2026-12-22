@@ -57,7 +57,7 @@ func TranslateFragNeeded(b []byte, outerSrc, outerDst, quoteSrc, quoteDst netip.
 		proto = ProtoICMPv6
 	}
 
-	out := newPacketTooBig6(outerSrc, outerDst, mtu, 40+len(l4))
+	out := newICMPError6(outerSrc, outerDst, 2, 0, mtu, 40+len(l4))
 	out[0], out[1], out[7] = 0x60|b[1]>>4, b[1]<<4, b[8]-1
 	quote := out[48:]
 	putIPv6Header(quote, quoteSrc, quoteDst, proto, payloadLen)

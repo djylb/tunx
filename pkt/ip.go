@@ -70,34 +70,37 @@ func ParseIP(b []byte) (Header, bool) {
 	return h, false
 }
 
-// Unreachable returns the "no route" destination unreachable error for
-// packet b (ICMP 3/0, ICMPv6 1/0), sent from b's destination to its source
-// and quoting as much of b as the minimum MTU allows. It returns nil for
-// ICMP errors, neighbor discovery, non-first fragments, non-unicast
-// addresses and malformed packets.
-func Unreachable(b []byte) []byte { return unreachable(b, 0, 0) }
+// UnreachableReason identifies the cause of a destination unreachable error.
+type UnreachableReason uint8
 
-// Prohibited is Unreachable with the "administratively prohibited" code
-// (ICMP 3/13, ICMPv6 1/1): policy forbids the destination.
-func Prohibited(b []byte) []byte { return unreachable(b, 13, 1) }
+// Destination unreachable reasons for IPv4 and IPv6.
+const (
+	NetworkUnreachable UnreachableReason = iota
+	HostUnreachable
+	PortUnreachable
+	AdministrativelyProhibited
+)
 
-func unreachable(b []byte, code4, code6 byte) []byte {
-	h, l4, ok := replyable(b)
-	if !ok {
+// Unreachable returns a destination unreachable reply from the original
+// destination, quoting up to 548 IPv4 or 1232 IPv6 bytes (RFC 1812, RFC 4443).
+// It returns nil for unknown reasons, invalid headers, ICMP errors, neighbor
+// discovery, non-first fragments and addresses outside global unicast.
+// The caller must exclude subnet-directed and link-layer broadcasts, which
+// cannot be recognized from a bare IP packet alone.
+func Unreachable(b []byte, reason UnreachableReason) []byte {
+	var code4, code6 byte
+	switch reason {
+	case NetworkUnreachable:
+	case HostUnreachable:
+		code4, code6 = 1, 3
+	case PortUnreachable:
+		code4, code6 = 3, 4
+	case AdministrativelyProhibited:
+		code4, code6 = 13, 1
+	default:
 		return nil
 	}
-	if h.Src.Is4() {
-		msg := make([]byte, 8+min(len(b), l4.Off+8))
-		msg[0], msg[1] = 3, code4
-		copy(msg[8:], b)
-		binary.BigEndian.PutUint16(msg[2:], Checksum(msg, 0))
-		return IPv4Packet(h.Dst, h.Src, ProtoICMP, msg)
-	}
-	msg := make([]byte, 8+min(len(b), maxICMPv6Quote))
-	msg[0], msg[1] = 1, code6
-	copy(msg[8:], b)
-	binary.BigEndian.PutUint16(msg[2:], Checksum(msg, Pseudo6(h.Dst, h.Src, ProtoICMPv6, len(msg))))
-	return IPv6Packet(h.Dst, h.Src, ProtoICMPv6, msg)
+	return icmpError(b, code4, 1, code6, 0)
 }
 
 // Reset returns the TCP RST that refuses segment b (RFC 9293 §3.10.7.1),
@@ -157,7 +160,7 @@ func Reject(b []byte) []byte {
 	if l4 := ipTransport(b); l4.OK && l4.Proto == ProtoTCP {
 		return nil // a RST or a truncated segment: never answered
 	}
-	return Prohibited(b)
+	return Unreachable(b, AdministrativelyProhibited)
 }
 
 // TCP flags.
@@ -172,8 +175,12 @@ const (
 // fragment that is not an ICMP error or neighbor discovery.
 func replyable(b []byte) (Header, L4, bool) {
 	h, ok := ParseIP(b)
+	if !ok || h.Src.Is4In6() || h.Dst.Is4In6() {
+		return h, L4{}, false
+	}
+	b = b[:ipLen(b)]
 	l4 := ipTransport(b)
-	if !ok || !l4.OK || !l4.First || !h.Src.IsGlobalUnicast() || !h.Dst.IsGlobalUnicast() {
+	if !l4.OK || !l4.First || !h.Src.IsGlobalUnicast() || !h.Dst.IsGlobalUnicast() {
 		return h, l4, false
 	}
 	switch l4.Proto {
@@ -217,35 +224,36 @@ func pseudo4(src, dst netip.Addr, proto uint8, n int) uint32 {
 // destination, as from a router on the path, and quotes as much of p as
 // the minimum MTU allows.
 func TooBig(p []byte, mtu int) []byte {
-	h, ok := ParseIP(p)
+	return icmpError(p, 4, 2, 0, mtu)
+}
+
+func icmpError(p []byte, code4, typ6, code6 byte, mtu int) []byte {
+	h, _, ok := replyable(p)
 	if !ok {
 		return nil
 	}
+	p = p[:ipLen(p)]
 	if h.Src.Is4() {
-		if !h.DF || h.Proto == ProtoICMP && isICMPError4(p) {
+		if code4 == 4 && !h.DF {
 			return nil
 		}
-		q := p[:min(len(p), int(p[0]&0x0f)*4+8)] // header + 8 bytes (RFC 792)
-		icmp := make([]byte, 8+len(q))
-		icmp[0], icmp[1] = 3, 4
-		binary.BigEndian.PutUint16(icmp[6:8], uint16(min(mtu, 0xffff)))
-		copy(icmp[8:], q)
-		setICMPChecksum(icmp, h.Dst, h.Src)
-		return IPv4Packet(h.Dst, h.Src, ProtoICMP, icmp)
+		msg := make([]byte, 8+min(len(p), 576-20-8))
+		msg[0], msg[1] = 3, code4
+		binary.BigEndian.PutUint16(msg[6:8], uint16(min(mtu, 0xffff)))
+		copy(msg[8:], p)
+		setICMPChecksum(msg, h.Dst, h.Src)
+		return IPv4Packet(h.Dst, h.Src, ProtoICMP, msg)
 	}
-	if h.Proto == ProtoICMPv6 && len(p) > 40 && p[40] < 128 {
-		return nil // never answer an ICMPv6 error
-	}
-	b := newPacketTooBig6(h.Dst, h.Src, mtu, len(p))
+	b := newICMPError6(h.Dst, h.Src, typ6, code6, mtu, len(p))
 	copy(b[48:], p)
 	setICMPChecksum(b[40:], h.Dst, h.Src)
 	return b
 }
 
-func newPacketTooBig6(src, dst netip.Addr, mtu, quoteLen int) []byte {
+func newICMPError6(src, dst netip.Addr, typ, code byte, mtu, quoteLen int) []byte {
 	b := make([]byte, 40+8+min(quoteLen, maxICMPv6Quote))
 	putIPv6Header(b, src, dst, ProtoICMPv6, len(b)-40)
-	b[40] = 2
+	b[40], b[41] = typ, code
 	binary.BigEndian.PutUint32(b[44:48], uint32(mtu))
 	return b
 }

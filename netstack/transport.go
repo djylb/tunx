@@ -3,7 +3,6 @@ package netstack
 import (
 	"context"
 	"fmt"
-	"math"
 	"net"
 	"net/netip"
 
@@ -56,7 +55,7 @@ func (s *Stack) DialContext(ctx context.Context, network, addr string) (net.Conn
 		if s.isClosed() {
 			return nil, net.ErrClosed
 		}
-		c, err := gonet.DialUDP(s.ip, nil, &full, proto)
+		c, err := s.openUDP(full, proto, true)
 		if err != nil {
 			return nil, err
 		}
@@ -79,11 +78,29 @@ func (s *Stack) DialContext(ctx context.Context, network, addr string) (net.Conn
 		s.mu.Unlock()
 		s.dials.Done()
 	}()
-	c, err := gonet.DialContextTCP(dialCtx, s.ip, full, proto)
+	q := new(waiter.Queue)
+	ep, err := s.ip.NewEndpoint(tcp.ProtocolNumber, proto, q)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("netstack: TCP endpoint: %s", err)
 	}
-	return c, nil
+	entry, ready := waiter.NewChannelEntry(waiter.WritableEvents)
+	q.EventRegister(&entry)
+	defer q.EventUnregister(&entry)
+	err = ep.Connect(full)
+	if _, ok := err.(*tcpip.ErrConnectStarted); ok {
+		select {
+		case <-dialCtx.Done():
+			ep.Close()
+			return nil, dialCtx.Err()
+		case <-ready:
+			err = ep.LastError()
+		}
+	}
+	if err != nil {
+		ep.Close()
+		return nil, &net.OpError{Op: "connect", Net: "tcp", Addr: net.TCPAddrFromAddrPort(endpoint), Err: fmt.Errorf("%s", err)}
+	}
+	return s.tcpConn(q, ep), nil
 }
 
 // ListenTCP listens for TCP connections on an address in the stack.
@@ -97,11 +114,46 @@ func (s *Stack) ListenTCP(addr netip.AddrPort) (net.Listener, error) {
 		return nil, net.ErrClosed
 	}
 	full, proto := fullAddress(addr)
-	l, err := gonet.ListenTCP(s.ip, full, proto)
+	q := new(waiter.Queue)
+	ep, err := s.ip.NewEndpoint(tcp.ProtocolNumber, proto, q)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("netstack: TCP endpoint: %s", err)
 	}
-	return l, nil
+	if err = ep.Bind(full); err == nil {
+		err = ep.Listen(4096)
+	}
+	if err != nil {
+		ep.Close()
+		return nil, fmt.Errorf("netstack: listen TCP: %s", err)
+	}
+	return &tcpListener{TCPListener: gonet.NewTCPListener(s.ip, q, ep), stack: s, q: q, ep: ep}, nil
+}
+
+type tcpListener struct {
+	*gonet.TCPListener
+	stack *Stack
+	q     *waiter.Queue
+	ep    tcpip.Endpoint
+}
+
+func (l *tcpListener) Accept() (net.Conn, error) {
+	entry, ready := waiter.NewChannelEntry(waiter.ReadableEvents | waiter.EventHUp | waiter.EventErr)
+	l.q.EventRegister(&entry)
+	defer l.q.EventUnregister(&entry)
+	for {
+		ep, q, err := l.ep.Accept(nil)
+		if err == nil {
+			return l.stack.tcpConn(q, ep), nil
+		}
+		if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+			return nil, fmt.Errorf("netstack: accept: %s", err)
+		}
+		select {
+		case <-ready:
+		case <-l.stack.done:
+			return nil, net.ErrClosed
+		}
+	}
 }
 
 // ListenUDP listens for UDP datagrams on an address in the stack.
@@ -115,54 +167,63 @@ func (s *Stack) ListenUDP(addr netip.AddrPort) (net.PacketConn, error) {
 		return nil, net.ErrClosed
 	}
 	full, proto := fullAddress(addr)
-	c, err := gonet.DialUDP(s.ip, &full, nil, proto)
+	c, err := s.openUDP(full, proto, false)
 	if err != nil {
 		return nil, err
 	}
 	return c, nil
 }
 
-func (s *Stack) forwardTCP(onTCP func(Flow, net.Conn) bool) {
-	forwarder := tcp.NewForwarder(s.ip, 0, math.MaxInt, func(req *tcp.ForwarderRequest) {
-		if s.isClosed() {
-			req.Complete(false)
-			return
-		}
-		flow := flowOf(req.ID())
-		queue := new(waiter.Queue)
-		ep, err := req.CreateEndpoint(queue)
-		req.Complete(err != nil)
-		if err != nil {
-			return
-		}
-		conn := gonet.NewTCPConn(queue, ep)
-		if s.isClosed() || !onTCP(flow, conn) {
-			ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true})
-			_ = conn.Close()
-		}
-	})
-	s.ip.SetTransportProtocolHandler(tcp.ProtocolNumber, forwarder.HandlePacket)
+func (s *Stack) openUDP(addr tcpip.FullAddress, proto tcpip.NetworkProtocolNumber, connect bool) (*udpConn, error) {
+	q := new(waiter.Queue)
+	ep, err := s.ip.NewEndpoint(udp.ProtocolNumber, proto, q)
+	if err != nil {
+		return nil, fmt.Errorf("netstack: UDP endpoint: %s", err)
+	}
+	if connect {
+		err = ep.Connect(addr)
+	} else {
+		err = ep.Bind(addr)
+	}
+	if err != nil {
+		ep.Close()
+		return nil, fmt.Errorf("netstack: open UDP: %s", err)
+	}
+	return s.udpConn(q, ep), nil
 }
 
-func (s *Stack) forwardUDP(onUDP func(Flow, net.Conn) bool) {
-	forwarder := udp.NewForwarder(s.ip, func(req *udp.ForwarderRequest) bool {
-		if s.isClosed() {
-			return false
-		}
-		queue := new(waiter.Queue)
-		ep, err := req.CreateEndpoint(queue)
+// UDPRequest describes a new UDP flow. Packet is an independent copy of
+// the opening IP packet. Conn has the datagram queued and writes from Dst
+// to Src. The owner must close it, including on idle expiry.
+type UDPRequest struct {
+	Conn   net.Conn
+	Flow   Flow
+	Packet []byte
+}
+
+func (s *Stack) forwardUDP(onUDP func(*UDPRequest) bool) {
+	s.ip.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, p *stack.PacketBuffer) bool {
+		q := new(waiter.Queue)
+		ep, err := udp.NewForwarderRequest(s.ip, id, p).CreateEndpoint(q)
 		if err != nil {
 			return false
 		}
-		flow, conn := flowOf(req.ID()), gonet.NewUDPConn(queue, ep)
+		r := &UDPRequest{Flow: flowOf(id), Packet: packetBytes(p), Conn: s.udpConn(q, ep)}
 		go func() {
-			if s.isClosed() || !onUDP(flow, conn) {
-				_ = conn.Close()
+			if s.isClosed() || !onUDP(r) {
+				_ = r.Conn.Close()
 			}
 		}()
 		return true
 	})
-	s.ip.SetTransportProtocolHandler(udp.ProtocolNumber, forwarder.HandlePacket)
+}
+
+func packetBytes(p *stack.PacketBuffer) []byte {
+	b := make([]byte, 0, p.Size())
+	for _, v := range p.AsSlices() {
+		b = append(b, v...)
+	}
+	return b
 }
 
 func flowOf(id stack.TransportEndpointID) Flow {

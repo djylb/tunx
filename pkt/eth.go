@@ -101,7 +101,7 @@ type L4 struct {
 }
 
 // Transport finds the transport header of f's IP packet in b. IPv6
-// extension headers (hop-by-hop, routing, destination options, fragment)
+// extension headers (hop-by-hop, routing, destination options, authentication, fragment)
 // are walked within the packet bounds.
 func Transport(b []byte, f Frame) L4 {
 	p := b[f.L3Off:]
@@ -130,8 +130,14 @@ func Transport(b []byte, f Frame) L4 {
 				}
 				nh, off = p[off], off+(int(p[off+1])+1)*8
 				continue
+			case 51:
+				if len(p) < off+12 || p[off+1] == 0 {
+					return L4{}
+				}
+				nh, off = p[off], off+(int(p[off+1])+2)*4
+				continue
 			case 44:
-				if len(p) < off+8 {
+				if fragment || len(p) < off+8 {
 					return L4{}
 				}
 				fragment = true
