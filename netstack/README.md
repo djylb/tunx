@@ -52,7 +52,9 @@ cfg.OnTCP = func(r *netstack.TCPRequest) {
 ```
 
 Only `Accept` sends a SYN-ACK. It waits for the handshake and returns a
-connection supporting `CloseRead` and `CloseWrite`. The caller owns it.
+connection supporting `CloseRead()`, `CloseWrite()` and `Abort(error)`. The
+caller owns it. Abort resets the peer. CloseRead leaves writes and deadline
+updates available. Read and write deadlines both use `Config.Clock`.
 `Refuse(true)` resets the attempt. To supply an ICMP response yourself,
 call `Refuse(false)` and, if it succeeds, construct the reply from
 `r.Packet`. Returning without a decision silently drops the attempt.
@@ -66,7 +68,13 @@ Repeated SYNs neither start more dials nor refresh the timeout. Set
 A peer reset or stack closure cancels a pending request. For peers that
 disappear silently, `TCPRequestTimeout` limits the wait for a decision
 (default 30 seconds from the first SYN). Expiry drops the request silently.
-Both settings take their default at zero and reject negative values.
+Zero selects each default. A negative limit allows any number of pending
+requests. A negative timeout disables the decision timer. Only a valid
+reset at the expected sequence number (SYN sequence plus one) cancels
+the dial. After acceptance a silent peer times out independently after
+127 seconds of SYN-ACK backoff (1, 2, 4, 8, 16, 32 and 64 seconds).
+`Stack.Stats()` reports the current `TCPPending` and cumulative
+`TCPPendingDrops` for new SYNs dropped at capacity.
 
 The request context ends on cancellation, expiry, callback return or the
 first decision. Use it for the target dial only. Set a shorter dial timeout

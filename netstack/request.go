@@ -14,6 +14,24 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+// Stats is a snapshot of the stack's TCP request counters.
+type Stats struct {
+	// TCPPending counts requests awaiting a decision or handshake completion.
+	TCPPending int
+	// TCPPendingDrops counts valid new SYNs dropped at MaxPendingTCP.
+	TCPPendingDrops uint64
+}
+
+// Stats returns the current request count and cumulative drops since New.
+func (s *Stack) Stats() Stats {
+	if s.tcp == nil {
+		return Stats{}
+	}
+	s.tcp.mu.Lock()
+	defer s.tcp.mu.Unlock()
+	return Stats{TCPPending: len(s.tcp.pending), TCPPendingDrops: s.ip.Stats().TCP.ForwardMaxInFlightDrop.Value()}
+}
+
 // ErrRequestDone means the request was already decided or canceled.
 var ErrRequestDone = errors.New("netstack: TCP request already resolved")
 
@@ -32,6 +50,7 @@ type pendingTCP struct {
 	cancel  context.CancelFunc
 	owner   *tcpForwarder
 	id      stack.TransportEndpointID
+	next    uint32
 	// Protected by owner.mu.
 	req       *tcp.ForwarderRequest
 	handshake *waiter.Queue
@@ -49,7 +68,9 @@ type tcpForwarder struct {
 func (r *TCPRequest) Context() context.Context { return r.state.context() }
 
 // Accept starts the handshake and waits for its completion. On success
-// the caller owns the connection, which supports CloseRead and CloseWrite.
+// the caller owns the connection, which supports CloseRead, CloseWrite
+// and Abort(error). A silent peer times out after the TCP retransmission
+// intervals of 1, 2, 4, 8, 16, 32 and 64 seconds (127 seconds in total).
 func (r *TCPRequest) Accept() (net.Conn, error) {
 	p := r.state
 	f := p.owner
@@ -135,7 +156,8 @@ func (s *Stack) forwardTCP(c Config) {
 			_, valid, ok := header.TCPValid(h, b.Data().Checksum, uint16(b.Data().Size()), id.Remote.Addr(), id.Local.Addr(), b.RXChecksumValidated)
 			if ok && valid {
 				f.mu.Lock()
-				if r := f.pending[id]; r != nil {
+				// Before the SYN-ACK only the SYN has consumed sequence space.
+				if r := f.pending[id]; r != nil && h.SequenceNumber() == r.state.next {
 					r.state.drop(false)
 				}
 				f.mu.Unlock()
@@ -149,14 +171,27 @@ func (s *Stack) forwardTCP(c Config) {
 		defer f.mu.Unlock()
 		// Reserve the tuple synchronously. The transport validates the SYN
 		// and dispatches only an admitted request on a separate goroutine.
-		if f.pending[id] != nil || len(f.pending) >= c.MaxPendingTCP || s.isClosed() {
+		if f.pending[id] != nil || s.isClosed() {
 			return true
 		}
+		// The transport owns the drop counter and checks the checksum
+		// before counting. Its in-flight set and pending are updated together
+		// under f.mu, so a handled SYN at capacity never starts a callback.
+		full := len(f.pending) >= c.MaxPendingTCP
 		if !fw.HandlePacket(id, b) {
 			return false
 		}
-		ctx, cancel := timeshim.WithTimeout(context.Background(), s.clock, c.TCPRequestTimeout)
-		p := &pendingTCP{context: func() context.Context { return ctx }, owner: f, id: id}
+		if full {
+			return true
+		}
+		var ctx context.Context
+		var cancel context.CancelFunc
+		if c.TCPRequestTimeout < 0 {
+			ctx, cancel = context.WithCancel(context.Background())
+		} else {
+			ctx, cancel = timeshim.WithTimeout(context.Background(), s.clock, c.TCPRequestTimeout)
+		}
+		p := &pendingTCP{context: func() context.Context { return ctx }, owner: f, id: id, next: h.SequenceNumber() + 1}
 		f.pending[id] = &TCPRequest{Flow: flowOf(id), Packet: packetBytes(b), state: p}
 		f.inflight.Add(1)
 		stop := context.AfterFunc(ctx, func() {

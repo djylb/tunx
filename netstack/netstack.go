@@ -43,10 +43,13 @@ type Config struct {
 	// true to keep the socket, false to close it.
 	OnUDP func(*UDPRequest) bool
 	// MaxPendingTCP bounds unanswered requests including handshakes in
-	// progress. Zero uses 1024. Excess SYNs are silently dropped.
+	// progress. Zero uses 1024. A negative value removes the limit.
+	// Excess SYNs are silently dropped and counted in Stats.
 	MaxPendingTCP int
 	// TCPRequestTimeout bounds the time from the first SYN to the decision.
-	// Zero uses 30 seconds. Retransmissions do not extend this interval.
+	// Zero uses 30 seconds. A negative value disables the decision timeout.
+	// Retransmissions do not extend this interval. Accept starts a separate
+	// TCP handshake with its own retransmission timeout.
 	TCPRequestTimeout time.Duration
 	Addrs             []netip.Prefix
 	MTU               int
@@ -84,8 +87,8 @@ func Supported() (ok bool, why string) { return true, "" }
 // matching listener. Inject only the packets to be handled. Callbacks run
 // concurrently on their own goroutines. Close does not wait for callbacks.
 func New(c Config) (*Stack, error) {
-	if c.MaxPendingTCP < 0 || c.TCPRequestTimeout < 0 {
-		return nil, fmt.Errorf("%w: negative TCP request limit or timeout", ErrInvalid)
+	if c.MaxPendingTCP < 0 {
+		c.MaxPendingTCP = math.MaxInt
 	}
 	if c.MaxPendingTCP == 0 {
 		c.MaxPendingTCP = 1024

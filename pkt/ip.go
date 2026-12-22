@@ -84,7 +84,7 @@ const (
 // Unreachable returns a destination unreachable reply from the original
 // destination, quoting up to 548 IPv4 or 1232 IPv6 bytes (RFC 1812, RFC 4443).
 // It returns nil for unknown reasons, invalid headers, ICMP errors, neighbor
-// discovery, non-first fragments and addresses outside global unicast.
+// discovery, non-first fragments and addresses outside global or link-local unicast.
 // The caller must exclude subnet-directed and link-layer broadcasts, which
 // cannot be recognized from a bare IP packet alone.
 func Unreachable(b []byte, reason UnreachableReason) []byte {
@@ -171,6 +171,10 @@ const (
 	flagACK = 0x10
 )
 
+func replyAddress(a netip.Addr) bool {
+	return a.IsGlobalUnicast() || a.IsLinkLocalUnicast()
+}
+
 // replyable reads b for a reply from its destination: a unicast first
 // fragment that is not an ICMP error or neighbor discovery.
 func replyable(b []byte) (Header, L4, bool) {
@@ -180,7 +184,7 @@ func replyable(b []byte) (Header, L4, bool) {
 	}
 	b = b[:ipLen(b)]
 	l4 := ipTransport(b)
-	if !l4.OK || !l4.First || !h.Src.IsGlobalUnicast() || !h.Dst.IsGlobalUnicast() {
+	if !l4.OK || !l4.First || !replyAddress(h.Src) || !replyAddress(h.Dst) {
 		return h, l4, false
 	}
 	switch l4.Proto {

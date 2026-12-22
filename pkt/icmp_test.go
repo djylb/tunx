@@ -84,7 +84,7 @@ func TestUnreachableRefusals(t *testing.T) {
 		{"IPv4 time exceeded", icmp4(11, 8), false},
 		{"IPv4 ICMP without a message", icmp4(0, 0), false},
 		{"IPv4 non-first fragment", frag, false},
-		{"IPv4 link-local source", udp(netip.MustParseAddr("169.254.1.1"), addr4B, 8), false},
+		{"IPv4 link-local source", udp(netip.MustParseAddr("169.254.1.1"), addr4B, 8), true},
 		{"IPv4 multicast destination", udp(addr4A, netip.MustParseAddr("224.0.0.251"), 8), false},
 		{"IPv4 unspecified source", udp(netip.IPv4Unspecified(), addr4B, 8), false},
 		{"IPv6 echo request", icmp6(128), true},
@@ -93,7 +93,7 @@ func TestUnreachableRefusals(t *testing.T) {
 		{"IPv6 neighbor solicitation", icmp6(135), false},
 		{"IPv6 router advertisement", icmp6(134), false},
 		{"IPv6 truncated ICMPv6", pkt.IPv6Packet(addr6A, addr6B, pkt.ProtoICMPv6, nil), false},
-		{"IPv6 link-local source", udp(netip.MustParseAddr("fe80::1"), addr6B, 8), false},
+		{"IPv6 link-local source", udp(netip.MustParseAddr("fe80::1"), addr6B, 8), true},
 		{"IPv6 multicast destination", udp(addr6A, pkt.AllNodes, 8), false},
 		{"empty", nil, false},
 		{"not IP", []byte{0x10, 0, 0}, false},
@@ -251,6 +251,35 @@ func TestResetEdges(t *testing.T) {
 	} {
 		if r := pkt.Reject(p); r != nil {
 			t.Errorf("%s: reply %x, want none", name, r)
+		}
+	}
+}
+
+func TestLinkLocalICMP(t *testing.T) {
+	for _, tc := range []struct{ src, dst, group string }{
+		{"169.254.1.1", "169.254.1.2", "224.0.0.1"},
+		{"fe80::1", "fe80::2", "ff02::1"},
+	} {
+		src, dst := netip.MustParseAddr(tc.src), netip.MustParseAddr(tc.dst)
+		for _, to := range []netip.Addr{dst, netip.MustParseAddr(tc.group)} {
+			p := udp(src, to, 1500)
+			if src.Is4() {
+				setFragQuoteHeader(p)
+			}
+			for _, reply := range [][]byte{pkt.TooBig(p, 1280), pkt.Unreachable(p, pkt.HostUnreachable)} {
+				if to.IsMulticast() {
+					if reply != nil {
+						t.Errorf("multicast %s answered", to)
+					}
+					continue
+				}
+				h, ok := pkt.ParseIP(reply)
+				if !ok || h.Src != dst || h.Dst != src {
+					t.Errorf("missing reply to %s", src)
+					continue
+				}
+				mustRouted(t, reply)
+			}
 		}
 	}
 }

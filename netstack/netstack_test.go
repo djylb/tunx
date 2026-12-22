@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/djylb/timeshim"
 	"github.com/djylb/tunx"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 )
 
@@ -290,7 +292,7 @@ func TestStackClockAndClose(t *testing.T) {
 	if !ok || why != "" {
 		t.Fatalf("Supported = %t, %q", ok, why)
 	}
-	for _, cfg := range []Config{{MTU: -1}, {MaxPendingTCP: -1}, {TCPRequestTimeout: -1}} {
+	for _, cfg := range []Config{{MTU: -1}} {
 		if _, err := New(cfg); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
@@ -486,7 +488,15 @@ func TestPendingTCP(t *testing.T) {
 						ip := header.IPv4(syn)
 						seg := header.TCP(ip.Payload())
 						seg.SetFlags(uint8(header.TCPFlagRst))
-						seg.SetSequenceNumber(seg.SequenceNumber() + 1)
+						seq := seg.SequenceNumber() + 1
+						seg.SetSequenceNumber(seq - 100)
+						seg.SetChecksum(0)
+						seg.SetChecksum(^seg.CalculateChecksum(header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(seg)))))
+						inject(t, b, syn)
+						if r.Context().Err() != nil {
+							t.Fatal("stale reset canceled dial")
+						}
+						seg.SetSequenceNumber(seq)
 						seg.SetChecksum(0)
 						seg.SetChecksum(^seg.CalculateChecksum(header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), uint16(len(seg)))))
 						seg.SetChecksum(seg.Checksum() ^ 1)
@@ -626,4 +636,183 @@ func TestTargetDialFailure(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestForwardCloseReadAndAbort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := openStack(t, Config{Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}})
+		accepted := make(chan net.Conn, 1)
+		b := openStack(t, Config{OnTCP: func(r *TCPRequest) {
+			c, err := r.Accept()
+			if err != nil {
+				t.Error(err)
+			}
+			accepted <- c
+		}})
+		connectStacks(t, a, b)
+		client, err := a.DialContext(t.Context(), "tcp", "198.51.100.9:8080")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = client.Close() }()
+		peer := <-accepted
+		defer func() { _ = peer.Close() }()
+		if err := peer.(interface{ CloseRead() error }).CloseRead(); err != nil {
+			t.Fatal(err)
+		}
+		if err := peer.SetDeadline(time.Now().Add(time.Hour)); err != nil {
+			t.Error(err)
+		} else {
+			checkStream(t, peer, client)
+		}
+		abort, ok := peer.(interface{ Abort(cause error) })
+		if !ok {
+			t.Fatal("missing Abort")
+		}
+		abort.Abort(io.ErrUnexpectedEOF)
+		_ = peer.Close()
+		if _, err := client.Read(make([]byte, 1)); err == nil || !strings.Contains(err.Error(), "connection reset") {
+			t.Fatalf("peer read = %v", err)
+		}
+		if err := peer.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+			t.Fatal(err)
+		}
+	})
+}
+
+type blockedWriter struct{ tcpip.Endpoint }
+
+func (blockedWriter) Write(tcpip.Payloader, tcpip.WriteOptions) (int64, tcpip.Error) {
+	return 0, &tcpip.ErrWouldBlock{}
+}
+
+type shiftedClock struct {
+	*timeshim.Fake
+	offset time.Duration
+}
+
+func (c *shiftedClock) Now() time.Time { return c.Fake.Now().Add(c.offset) }
+
+func TestClockDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clock := &shiftedClock{Fake: timeshim.NewFake(time.Unix(42, 0))}
+		s := openStack(t, Config{Clock: clock, Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}})
+		c, err := s.DialContext(t.Context(), "udp", "192.0.2.2:53")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = c.Close() }()
+		ready := make(chan struct{}, 1)
+		c.(readNotifier).NotifyReadable(func() { ready <- struct{}{} })
+		if err := c.SetDeadline(clock.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("before")); err != nil {
+			t.Error(err)
+		}
+		// Model backpressure independently of the endpoint's send buffer size.
+		uc := c.(*udpConn)
+		uc.ep = blockedWriter{uc.ep}
+		blocked := make(chan error, 2)
+		go func() { _, err := c.Write([]byte("blocked")); blocked <- err }()
+		go func() { _, err := c.Read(make([]byte, 1)); blocked <- err }()
+		synctest.Wait()
+		clock.offset = -time.Second
+		clock.Advance(2 * time.Second)
+		synctest.Wait()
+		if len(ready) != 0 || len(blocked) != 0 {
+			t.Fatal("early deadline")
+		}
+		clock.Advance(time.Second)
+		synctest.Wait()
+		if len(ready) != 1 {
+			t.Error("timer was not rearmed")
+		}
+		if len(blocked) != 2 {
+			t.Fatal("deadline did not wake both operations")
+		}
+		for range 2 {
+			if err := <-blocked; !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Errorf("blocked operation: %v", err)
+			}
+		}
+		if _, err := c.Write([]byte("after")); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("write after expiry = %v", err)
+		}
+	})
+}
+
+func TestHandshakeBound(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := timeshim.NewFake(time.Unix(42, 0))
+		a := openStack(t, Config{Clock: clk, Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}})
+		result := make(chan error, 2)
+		b := openStack(t, Config{Clock: clk, MaxPendingTCP: 1, TCPRequestTimeout: -1, OnTCP: func(r *TCPRequest) {
+			c, err := r.Accept()
+			if c != nil {
+				_ = c.Close()
+			}
+			result <- err
+		}})
+		dst := netip.MustParseAddrPort("198.51.100.9:8080")
+		_ = startDial(t, a, dst)
+		syn := readPacket(t, a)
+		inject(t, b, syn)
+		_ = readPacket(t, b)
+		inject(t, b, syn)
+		_ = startDial(t, a, netip.AddrPortFrom(dst.Addr(), 8081))
+		second := readPacket(t, a)
+		inject(t, b, second)
+		if st := b.Stats(); st.TCPPendingDrops != 1 || st.TCPPending != 1 {
+			t.Fatalf("at limit: %+v", st)
+		}
+		// The transport doubles the interval up to the last 64-second wait.
+		for delay := time.Second; delay <= 32*time.Second; delay *= 2 {
+			clk.Advance(delay)
+			synctest.Wait()
+		}
+		clk.Advance(64*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if len(result) != 0 {
+			t.Fatal("early handshake expiry")
+		}
+		clk.Advance(time.Nanosecond)
+		synctest.Wait()
+		if len(result) != 1 || <-result == nil || b.Stats().TCPPending != 0 {
+			t.Fatal("silent handshake did not expire")
+		}
+		inject(t, b, second)
+		if st := b.Stats(); st.TCPPending != 1 || st.TCPPendingDrops != 1 {
+			t.Fatalf("after expiry: %+v", st)
+		}
+	})
+}
+
+func TestUnlimitedTCPRequests(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := timeshim.NewFake(time.Unix(42, 0))
+		a := openStack(t, Config{Clock: clk, Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.1/24")}})
+		seen := make(chan *TCPRequest, 2)
+		b := openStack(t, Config{Clock: clk, MaxPendingTCP: -1, TCPRequestTimeout: -1, OnTCP: func(r *TCPRequest) { seen <- r; <-r.Context().Done() }})
+		dst := netip.MustParseAddrPort("198.51.100.9:8080")
+		for i := range 2 {
+			_ = startDial(t, a, netip.AddrPortFrom(dst.Addr(), dst.Port()+uint16(i)))
+			inject(t, b, readPacket(t, a))
+		}
+		synctest.Wait()
+		clk.Advance(time.Hour)
+		synctest.Wait()
+		if st := b.Stats(); st.TCPPending != 2 || st.TCPPendingDrops != 0 {
+			t.Fatalf("unlimited: %+v", st)
+		}
+		for range 2 {
+			r := <-seen
+			if _, ok := r.Context().Deadline(); ok {
+				t.Error("unexpected deadline")
+			}
+			if err := r.Refuse(false); err != nil {
+				t.Error(err)
+			}
+		}
+	})
 }
