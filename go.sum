@@ -1,9 +1,9 @@
-github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc h1:gN+bAZfgSEOjmuCbeF0YX/QNtrlYXmy1ghFyLRj7WCI=
-github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc/go.mod h1:DDoGyo4U32F28g1klORSQzFmWWPPF31tdkmLjhA/k1Y=
-github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada h1:D6vVHCl4KQ0obCmKgkkn7wG+pO2xRaT0+JtyU+dla3w=
-github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada/go.mod h1:skuD5BHh/MCJGSC9JWlCTfW7q5I5I5Abv1PnVhBRpoE=
-github.com/godbus/dbus/v5 v5.2.2 h1:TUR3TgtSVDmjiXOgAAyaZbYmIeP3DPkld3jgKGV8mXQ=
-github.com/godbus/dbus/v5 v5.2.2/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
+github.com/djylb/lifecycle v0.0.0-20261223124754-1a7cd3f3c652 h1:ZSPXw97d1nKKbYLs3lYEsAzKf9hfc5fEJa7o9I82t2o=
+github.com/djylb/lifecycle v0.0.0-20261223124754-1a7cd3f3c652/go.mod h1:mj9azT3/DLFkmmBNLIcF+abZUEHwmyRvh4UyZwDj3ss=
+github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577 h1:d6bs0fTMbEg8wnBOWvhViaz+yAz7bPb4A0zYLgoSOsk=
+github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577/go.mod h1:j7cDAWjZ1mtzrSZo+g7lGl66eP83TSPR9iei3Wtz75Q=
+github.com/godbus/dbus/v5 v5.2.4 h1:F2gUCy++NMIxGmo9J+z5le/+ZC8W1OgeR51P4i9ZB/U=
+github.com/godbus/dbus/v5 v5.2.4/go.mod h1:3AAv2+hPq5rdnr5txxxRwiGjPXamgoIHgz9FPBfOp3c=
 github.com/google/btree v1.1.2 h1:xf4v41cLI2Z6FxbKm+8Bu+m8ifhj15JuZ9sa0jZCMUU=
 github.com/google/btree v1.1.2/go.mod h1:qOPhT0dTNdNzV6Z/lhRX0YXUafgPLFUh+gZMl761Gm4=
 golang.org/x/net v0.65.0 h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=

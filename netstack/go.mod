@@ -3,7 +3,7 @@ module github.com/djylb/tunx/netstack
 go 1.27.4
 
 require (
-	github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada
+	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577
 	github.com/djylb/tunx v0.0.0-20261221041813-02fa79e5ebd3
 	gvisor.dev/gvisor v0.0.0-20261214050650-00e92190a8c0
 )

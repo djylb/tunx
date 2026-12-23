@@ -3,9 +3,9 @@ module github.com/djylb/tunx
 go 1.27
 
 require (
-	github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc
-	github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada
-	github.com/godbus/dbus/v5 v5.2.2
+	github.com/djylb/lifecycle v0.0.0-20261223124754-1a7cd3f3c652
+	github.com/djylb/timeshim v0.0.0-20261223124254-40ec49572577
+	github.com/godbus/dbus/v5 v5.2.4
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
 	golang.zx2c4.com/wireguard v0.0.0-20261024220952-b3bc704ef0ee
