@@ -13,8 +13,8 @@ type Lease struct {
 	Router netip.Addr
 	DNS    []netip.Addr
 	Server netip.Addr
-	// Acquired is when the ACK arrived; T1, T2, Time the renewal,
-	// rebinding and lease times (Time 0: infinite).
+	// Acquired is when the ACK arrived, on the clock of the link; T1, T2,
+	// Time the renewal, rebinding and lease times (Time 0: infinite).
 	Acquired     time.Time
 	T1, T2, Time time.Duration
 

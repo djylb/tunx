@@ -43,7 +43,7 @@ func TestDHCPRunnerTimers(t *testing.T) {
 		f := &dhcpFixture{}
 		cfg := f.config()
 		cfg.NextXID = nil
-		d := NewDHCPRunner(clock, cfg)
+		d := NewDHCPRunner(NewClock(clock), cfg)
 		checkTimer := func(want ...time.Time) {
 			t.Helper()
 			synctest.Wait()
@@ -94,7 +94,7 @@ func TestDHCPRunnerOverflowAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clock := timeshim.NewFake(at(100))
 		f := &dhcpFixture{up: true, now: clock.Now()}
-		d := NewDHCPRunner(clock, f.config())
+		d := NewDHCPRunner(NewClock(clock), f.config())
 		if d.Deliver(nil, pkt.Frame{}) {
 			t.Fatal("consumed unrelated frame")
 		}

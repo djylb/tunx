@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/djylb/lifecycle v0.0.0-20261221164714-5632eb7cfdfc
-	github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1
+	github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada
 	github.com/godbus/dbus/v5 v5.2.2
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0

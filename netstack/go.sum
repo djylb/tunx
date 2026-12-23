@@ -1,5 +1,5 @@
-github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1 h1:y+H0cF+IiOpbTedOh9hi22HRVXmqa3sqBdChwgFkISE=
-github.com/djylb/timeshim v0.0.0-20261220195132-5e55432e8dd1/go.mod h1:btb4BaMuOhpcFZzNgd0ZiXt621fpdKjgi6uClfmtZek=
+github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada h1:D6vVHCl4KQ0obCmKgkkn7wG+pO2xRaT0+JtyU+dla3w=
+github.com/djylb/timeshim v0.0.0-20261223081411-f9d8fe33aada/go.mod h1:skuD5BHh/MCJGSC9JWlCTfW7q5I5I5Abv1PnVhBRpoE=
 github.com/djylb/tunx v0.0.0-20261221041813-02fa79e5ebd3 h1:/cNhmsn3iKDXAcCq15GFL57Ga4NEq6XkGzG6Dj+4E5U=
 github.com/djylb/tunx v0.0.0-20261221041813-02fa79e5ebd3/go.mod h1:q5eyVLSbecmvuTiOQBfRxy37y23gl5e2nSCDCeU4zc8=
 github.com/google/btree v1.1.3 h1:CVpQJjYgC4VbzxeGVHfvZrv1ctoYCAI8vbl07Fcxlyg=

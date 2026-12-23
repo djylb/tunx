@@ -4,7 +4,8 @@
 //
 // Drive DHCPClient, Monitor, Probe and RATracker from a single event loop
 // using caller-supplied times. DHCPRunner can drive DHCPClient in a separate
-// goroutine using a timeshim.Clock. The caller supplies frame I/O and
+// goroutine. Take all times of a link from one Clock, which counts the sleep
+// of the machine and ignores changes of the wall clock. The caller supplies frame I/O and
 // decides how to apply leases and routes.
 //
 // Deadlines are absolute times. For a selected SLAAC address a zero

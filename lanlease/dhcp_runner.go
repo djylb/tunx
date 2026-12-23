@@ -14,16 +14,19 @@ import (
 // DHCPRunner drives a DHCPClient in the goroutine calling Run. Deliver and
 // LinkUp may be called concurrently, including from the client's callbacks.
 type DHCPRunner struct {
-	clock  timeshim.Clock
+	clock  *Clock
 	client *DHCPClient
 	in     *lifecycle.Queue[DHCPInput]
 	ready  chan struct{}
 	up     chan struct{}
 }
 
-// NewDHCPRunner prepares a DHCPv4 exchange. A nil clock uses the system
-// clock. If cfg.NextXID is nil, transaction IDs come from crypto/rand.
-func NewDHCPRunner(clock timeshim.Clock, cfg DHCPConfig) *DHCPRunner {
+// NewDHCPRunner prepares a DHCPv4 exchange. The times of its leases are those
+// of clock; nil makes one on the system clock. If cfg.NextXID is nil, transaction IDs come from crypto/rand.
+func NewDHCPRunner(clock *Clock, cfg DHCPConfig) *DHCPRunner {
+	if clock == nil {
+		clock = NewClock(nil)
+	}
 	if cfg.NextXID == nil {
 		cfg.NextXID = func() uint32 {
 			var b [4]byte
@@ -36,7 +39,7 @@ func NewDHCPRunner(clock timeshim.Clock, cfg DHCPConfig) *DHCPRunner {
 		panic(err) // Fixed capacity and policy are valid.
 	}
 	return &DHCPRunner{
-		clock: timeshim.Or(clock), client: NewDHCP(cfg), in: in,
+		clock: clock, client: NewDHCP(cfg), in: in,
 		ready: make(chan struct{}, 1), up: make(chan struct{}, 1),
 	}
 }
@@ -87,7 +90,7 @@ func (d *DHCPRunner) Run(ctx context.Context) error {
 		var tick <-chan time.Time
 		if !deadline.IsZero() {
 			if timer == nil {
-				timer = timeshim.NewTimerAt(d.clock, deadline)
+				timer = d.clock.NewTimerAt(deadline)
 			} else if deadline != armed {
 				timer.ResetAt(deadline)
 			}
