@@ -131,8 +131,13 @@ func TestOwnerTableInNetns(t *testing.T) {
 		if err := primary.Close(); err != nil {
 			return err
 		}
-		rules, routes, err := Sweep(cfg)
-		if err != nil || rules == 0 || routes == 0 {
+		// Somebody else took the last tables since: only rules are removed.
+		rules, routes, err := SweepWithin(cfg, tunx.TableRange{First: 110, Count: 13}.Contains)
+		if err != nil || rules == 0 || routes != 0 {
+			return fmt.Errorf("sweep within the first tables: %d rules, %d routes, %w", rules, routes, err)
+		}
+		rules, routes, err = Sweep(cfg)
+		if err != nil || rules != 0 || routes == 0 {
 			return fmt.Errorf("sweep: %d rules, %d routes, %w", rules, routes, err)
 		}
 		if n, err := bandRules(); err != nil || n != 0 {

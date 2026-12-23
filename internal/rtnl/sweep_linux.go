@@ -39,6 +39,12 @@ func Claim(c tunx.RouteConfig) (release func(), err error) {
 // Only the holder of the Claim calls it, before installing anything; it
 // returns the counts removed.
 func Sweep(c tunx.RouteConfig) (rules, routes int, err error) {
+	return SweepWithin(c, func(uint32) bool { return true })
+}
+
+// SweepWithin is Sweep for a policy of which others use some tables. It
+// leaves the routes of the tables that free rejects.
+func SweepWithin(c tunx.RouteConfig, free func(table uint32) bool) (rules, routes int, err error) {
 	fd, err := socket()
 	if err != nil {
 		return 0, 0, err
@@ -73,7 +79,7 @@ func Sweep(c tunx.RouteConfig) (rules, routes int, err error) {
 		}
 		for _, b := range es {
 			e, ok := parseRoute(b)
-			if !ok || (e.table != c.Table && e.table != c.BlockTable && !c.OwnerTables.Contains(e.table)) {
+			if !ok || (e.table != c.Table && e.table != c.BlockTable && !c.OwnerTables.Contains(e.table)) || !free(e.table) {
 				continue
 			}
 			if err := requestOn(fd, unix.RTM_DELROUTE, unix.NLM_F_ACK, b, nil); err != nil {

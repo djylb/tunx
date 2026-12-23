@@ -216,7 +216,7 @@ A changed address, gateway or IPv4 authority loses its previous grant before ins
 
 ## Routing policy
 
-Use one `tunx.RouteConfig` for `routedrv.Claim`, `Router`, `Guard` and `BindSocket`. Reserve two distinct table IDs and 16 consecutive priorities starting at `PriorityBase`. Acquire the claim before opening routers or a guard. Keep the guard active while removing the routes, then close the guard and release the claim. `Claim` cleans up an interrupted run before returning. Use `Recover` when only cleanup is needed.
+Use one `tunx.RouteConfig` for `routedrv.Claim`, `Router`, `Guard` and `BindSocket`. Reserve two distinct table IDs and 16 consecutive priorities starting at `PriorityBase`. Acquire the claim before opening routers or a guard. Keep the guard active while removing the routes, then close the guard and release the claim. `Claim` cleans up an interrupted run before returning. Use `Recover` when only cleanup is needed, or `RecoverWithin` when other programs have moved into some of the tables on Linux.
 
 Open a router by the name of a tunnel you control. `Set` installs a versioned IPv4 and IPv6 plan. `Routes` checks the kernel, repairs missing routes and reports the applied version for each family. `Watch` triggers checks on route changes. A throw prefix follows the host path. More-specific policy prefixes take precedence, with throw winning a tie.
 

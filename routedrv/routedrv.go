@@ -57,6 +57,13 @@ func Recover(c tunx.RouteConfig) (Swept, error) {
 	return swept, err
 }
 
+// RecoverWithin is Recover for a policy that lost some of its tables to other
+// programs. It removes the rules of the policy, but routes only from the given
+// tables: an empty range leaves them all. Tables exist on Linux only.
+func RecoverWithin(c tunx.RouteConfig, tables tunx.TableRange) (Swept, error) {
+	return recoverWithin(c, tables)
+}
+
 // BindSocket selects the host path for a transport socket before connect.
 // network is tcp4, tcp6, udp4 or udp6 as supplied by net.Dialer.Control.
 // uplink is the physical interface index on macOS and Windows. Linux uses

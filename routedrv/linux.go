@@ -114,6 +114,19 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 	}), Swept{Rules: rules, Routes: routes}, nil
 }
 
+func recoverWithin(c tunx.RouteConfig, tables tunx.TableRange) (Swept, error) {
+	if err := c.Validate(); err != nil {
+		return Swept{}, err
+	}
+	release, err := rtnl.Claim(c)
+	if err != nil {
+		return Swept{}, err
+	}
+	defer release()
+	rules, routes, err := rtnl.SweepWithin(c, tables.Contains)
+	return Swept{Rules: rules, Routes: routes}, err
+}
+
 func bindSocket(c tunx.RouteConfig, _ string, _ int, conn syscall.RawConn) error {
 	return socketOption(conn, func(fd uintptr) error {
 		mark, err := unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK)

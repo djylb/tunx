@@ -21,6 +21,10 @@ func guard(_ tunx.RouteConfig) (tunx.GuardFunc, error) { return nil, tunx.ErrNoD
 
 func claim(_ tunx.RouteConfig) (func(), Swept, error) { return nil, Swept{}, tunx.ErrNoDriver }
 
+func recoverWithin(tunx.RouteConfig, tunx.TableRange) (Swept, error) {
+	return Swept{}, tunx.ErrNoDriver
+}
+
 func bindSocket(_ tunx.RouteConfig, _ string, _ int, _ syscall.RawConn) error {
 	return tunx.ErrNoDriver
 }

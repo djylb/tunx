@@ -70,6 +70,8 @@ var claims = struct {
 
 func supported() (bool, string) { return true, "" }
 
+func recoverWithin(c tunx.RouteConfig, _ tunx.TableRange) (Swept, error) { return Recover(c) }
+
 func claim(c tunx.RouteConfig) (func(), Swept, error) {
 	if err := c.Validate(); err != nil {
 		return nil, Swept{}, err
