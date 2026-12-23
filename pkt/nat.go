@@ -5,8 +5,6 @@ import (
 	"net/netip"
 )
 
-// Packets with IPv6 extension headers are left untranslated.
-
 // Flow is the transport identity of an IP packet: protocol and both
 // endpoints (ports 0 for protocols without them, and for non-first IPv4
 // fragments).
@@ -48,8 +46,9 @@ func l4Offset(pkt []byte) int {
 
 // RewriteAddr replaces the destination (dst) or source address of pkt
 // with to, of the same family, and updates the IPv4 header checksum and
-// the TCP, UDP and ICMPv6 checksums incrementally (RFC 1624); false when
-// pkt is not an IP packet of to's family.
+// the TCP, UDP and ICMPv6 checksums incrementally (RFC 1624), so a
+// damaged packet stays damaged. Fragments may be rewritten one by one;
+// false when pkt is not an IP packet of to's family.
 func RewriteAddr(pkt []byte, dst bool, to netip.Addr) bool {
 	h, ok := ParseIP(pkt)
 	if !ok || h.Src.Is4() != to.Is4() {
@@ -73,22 +72,23 @@ func RewriteAddr(pkt []byte, dst bool, to netip.Addr) bool {
 		nw = a[:]
 	}
 	old := pkt[at : at+len(nw)]
-	if off := l4Offset(pkt); off > 0 {
+	if l4 := ipTransport(pkt); l4.OK && l4.First {
+		off, proto := l4.Off, l4.Proto
 		var c int
 		switch {
-		case h.Proto == ProtoTCP && len(pkt) >= off+18:
+		case proto == ProtoTCP && len(pkt) >= off+18:
 			c = off + 16
-		case h.Proto == ProtoUDP && len(pkt) >= off+8:
+		case proto == ProtoUDP && len(pkt) >= off+8:
 			c = off + 6
 			if to.Is4() && binary.BigEndian.Uint16(pkt[c:]) == 0 {
 				c = 0 // no UDP checksum (IPv4)
 			}
-		case h.Proto == ProtoICMPv6 && len(pkt) >= off+4:
+		case proto == ProtoICMPv6 && len(pkt) >= off+4:
 			c = off + 2
 		}
 		if c > 0 {
 			sum := adjust(binary.BigEndian.Uint16(pkt[c:]), old, nw)
-			if sum == 0 && h.Proto == ProtoUDP {
+			if sum == 0 && proto == ProtoUDP {
 				sum = 0xffff
 			}
 			binary.BigEndian.PutUint16(pkt[c:], sum)
@@ -99,6 +99,50 @@ func RewriteAddr(pkt []byte, dst bool, to netip.Addr) bool {
 	}
 	copy(old, nw)
 	return true
+}
+
+// TranslateAddr is RewriteAddr for an address translation: an ICMP error
+// about a translated packet also quotes the other side's view of it. The
+// quoted packet's opposite endpoint is replaced where it is the old address.
+func TranslateAddr(pkt []byte, dst bool, to netip.Addr) bool {
+	h, ok := ParseIP(pkt)
+	if !ok {
+		return false
+	}
+	old := h.Src
+	if dst {
+		old = h.Dst
+	}
+	if old == to {
+		return true
+	}
+	if !RewriteAddr(pkt, dst, to) {
+		return false
+	}
+	l4 := ipTransport(pkt)
+	if !l4.OK || !l4.First || len(pkt) < l4.Off+8 || !quotesPacket(l4.Proto, pkt[l4.Off]) {
+		return true
+	}
+	quote := pkt[l4.Off+8:]
+	inner, ok := ParseIP(quote)
+	if !ok || dst && inner.Src != old || !dst && inner.Dst != old {
+		return true
+	}
+	// The quote is a run of 16-bit words of the ICMP message: exchange its
+	// sum in the message's checksum.
+	var before, after [2]byte
+	binary.BigEndian.PutUint16(before[:], ^Checksum(quote, 0))
+	if RewriteAddr(quote, !dst, to) {
+		binary.BigEndian.PutUint16(after[:], ^Checksum(quote, 0))
+		sum := pkt[l4.Off+2:]
+		binary.BigEndian.PutUint16(sum, adjust(binary.BigEndian.Uint16(sum), before[:], after[:]))
+	}
+	return true
+}
+
+// quotesPacket reports an ICMP error that carries the packet it is about.
+func quotesPacket(proto, typ uint8) bool {
+	return proto == ProtoICMP && (typ == 3 || typ == 11 || typ == 12) || proto == ProtoICMPv6 && typ >= 1 && typ <= 4
 }
 
 // adjust is checksum sum updated for 16-bit words old replaced by nw

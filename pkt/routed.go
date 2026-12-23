@@ -33,9 +33,7 @@ func ParseRouted(b []byte) (Routed, bool) {
 	if len(l4) < 8 {
 		return Routed{}, false
 	}
-	icmpError := h.Proto == ProtoICMP && (l4[0] == 3 || l4[0] == 11 || l4[0] == 12) ||
-		h.Proto == ProtoICMPv6 && l4[0] >= 1 && l4[0] <= 4
-	if !icmpError {
+	if !quotesPacket(h.Proto, l4[0]) {
 		return Routed{}, false
 	}
 	quote := l4[8:]
