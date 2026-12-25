@@ -436,10 +436,11 @@ func TestScheduleAbsoluteExpiryAcrossClockAdvance(t *testing.T) {
 	clock := timeshim.NewFake(start)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
-	b := &Binding{opts: Config{Clock: clock}, ctx: ctx, cancel: cancel, done: make(chan struct{}), version: 1, until: start.Add(time.Second)}
+	b := &Binding{opts: Config{Clock: clock}, wall: clock, line: timeshim.NewTimeline(clock), ctx: ctx, cancel: cancel, done: make(chan struct{}), version: 1, until: start.Add(time.Second)}
+	sampled := b.now()
 	// Model advancement after the caller sampled now and before arming.
 	clock.Advance(time.Second / 2)
-	b.schedule(start, false)
+	b.schedule(sampled, false)
 	if b.timer == nil {
 		t.Fatal("expiry timer was not armed")
 	}
@@ -447,4 +448,119 @@ func TestScheduleAbsoluteExpiryAcrossClockAdvance(t *testing.T) {
 	if b.timer != nil || !errors.Is(b.Err(), ErrTimeout) {
 		t.Fatalf("expiry was not delivered at the absolute deadline: %v", b.Err())
 	}
+}
+
+// sleeper is a machine whose timers and Local stand still while it sleeps and
+// whose wall clock can be set.
+type sleeper struct {
+	*timeshim.Fake
+	slept, set time.Duration
+}
+
+func (s *sleeper) Now() time.Time                 { return s.Fake.Now().Add(s.slept + s.set) }
+func (s *sleeper) Local() time.Time               { return s.Fake.Now() }
+func (s *sleeper) Elapsed() (time.Duration, bool) { return s.Fake.Now().Sub(at(0)) + s.slept, true }
+
+// sleeping is a client on a sleeper whose device and peer always succeed.
+type sleeping struct {
+	*Binding
+	host      *sleeper
+	clock     *timeshim.Alarms
+	installed []netip.Prefix
+	acks      int
+}
+
+func newSleeping(t *testing.T) *sleeping {
+	t.Helper()
+	f := &sleeping{host: &sleeper{Fake: timeshim.NewFake(at(100))}}
+	f.clock = timeshim.NewAlarms(f.host, nil)
+	var err error
+	f.Binding, err = (Client{Clock: f.clock}).Attach(t.Context(), func(context.Context, Message) error { f.acks++; return nil }, Device{
+		Layer:    tunx.L2,
+		Install:  func(p Plan) error { f.installed = p.Addresses; return nil },
+		Verified: func() bool { return true },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func (f *sleeping) wantTimers(t *testing.T, want int) {
+	t.Helper()
+	if n := f.host.Pending(); n != want {
+		t.Fatalf("%d timers pending, want %d", n, want)
+	}
+}
+
+func TestDeadlinePassesInSleep(t *testing.T) {
+	for _, wake := range []bool{false, true} {
+		f := newSleeping(t)
+		s := Snapshot{Addresses: []netip.Prefix{v4, v6}, Server: netip.MustParseAddr("192.0.2.1"), Expires4: at(100).Add(time.Hour)}
+		deliver(t, f.Binding, Message{Version: 1, Offer: &s}, false)
+		deliver(t, f.Binding, Message{Version: 1}, true)
+		f.wantTimers(t, 1)
+		f.host.slept = 2 * time.Hour
+		if wake {
+			timeshim.Wake(f.clock)
+			f.host.Advance(0) // runs what the wake started
+		} else {
+			f.host.Advance(time.Minute)
+		}
+		if !slices.Equal(f.installed, []netip.Prefix{v6}) {
+			t.Fatalf("wake %v: the device kept %v", wake, f.installed)
+		}
+		f.wantTimers(t, 0) // no deadline is left
+	}
+}
+
+func TestWallClockSetBack(t *testing.T) {
+	f := newSleeping(t)
+	s := Snapshot{Addresses: []netip.Prefix{v4}, Server: netip.MustParseAddr("192.0.2.1"), Expires4: at(100).Add(time.Hour)}
+	deliver(t, f.Binding, Message{Version: 1, Offer: &s}, false)
+	f.host.set = -24 * time.Hour
+	for want := 2; want <= int(DefaultTimeout/time.Second); want++ {
+		f.host.Advance(time.Second)
+		if f.acks != want {
+			t.Fatalf("%d receipts, want %d", f.acks, want)
+		}
+	}
+	if err := f.Err(); err != nil {
+		t.Fatal("closed within the confirmation window:", err)
+	}
+	f.host.Advance(time.Second)
+	if !errors.Is(f.Err(), ErrTimeout) || len(f.installed) != 0 {
+		t.Fatal("the confirmation window did not end", f.Err(), f.installed)
+	}
+	f.wantTimers(t, 0)
+}
+
+// An offer repeated after the window was slept through does not keep the
+// binding open without a timer.
+func TestWindowPassesInSleep(t *testing.T) {
+	f := newSleeping(t)
+	offer := Message{Version: 1, Offer: &Snapshot{Addresses: []netip.Prefix{v4}}}
+	deliver(t, f.Binding, offer, false)
+	f.host.slept = time.Hour
+	deliver(t, f.Binding, offer, false)
+	if f.acks != 1 || len(f.installed) != 0 {
+		t.Fatal("the offer outlived its window", f.acks, f.installed)
+	}
+	f.host.Advance(0)
+	if !errors.Is(f.Err(), ErrTimeout) {
+		t.Fatal(f.Err())
+	}
+	f.wantTimers(t, 0)
+}
+
+func TestCloseLeavesNoTimer(t *testing.T) {
+	f := newSleeping(t)
+	s := Snapshot{Addresses: []netip.Prefix{v4}, Server: netip.MustParseAddr("192.0.2.1"), Expires4: at(100).Add(time.Hour)}
+	deliver(t, f.Binding, Message{Version: 1, Offer: &s}, false)
+	f.wantTimers(t, 2) // a retry and the deadline
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f.wantTimers(t, 0)
 }

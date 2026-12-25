@@ -35,7 +35,13 @@ type AddressSource func(ctx context.Context) (Snapshot, error)
 // Config holds the timing of one endpoint. Each end is configured
 // independently; the two ends need not agree.
 type Config struct {
-	// Clock drives deadlines and retries; nil uses the system clock.
+	// Clock tells the wall time that address deadlines are compared with and
+	// times the confirmation window and retries; nil uses the system clock.
+	// Deadlines that passed while the machine slept, or because the wall clock
+	// was set, are noticed within a minute on the system clock and on a
+	// [timeshim.AlarmClock], whose Wake makes it immediate. Share one
+	// timeshim.Alarms between bindings to wake them together. On other clocks
+	// AfterFunc alone decides.
 	Clock timeshim.Clock
 	// Timeout is the confirmation window of one offer; zero means DefaultTimeout.
 	Timeout time.Duration
@@ -122,7 +128,9 @@ func retained(old, next Path, now time.Time) Path {
 type Binding struct {
 	mu                       sync.Mutex
 	opts                     Config
-	ctx                      context.Context //nolint:containedctx // The session owns cancellation of its timer and in-flight signal writes.
+	wall                     timeshim.Clock     // Address deadlines.
+	line                     *timeshim.Timeline // The confirmation window and retries.
+	ctx                      context.Context    //nolint:containedctx // The session owns cancellation of its timer and in-flight signal writes.
 	cancel                   context.CancelCauseFunc
 	stop                     func() bool
 	signal                   Signal
@@ -132,8 +140,9 @@ type Binding struct {
 	onRetryError             func(Version, error)
 	current                  Snapshot
 	active                   atomic.Pointer[paths]
-	until                    time.Time
-	timer                    timeshim.Timer
+	until                    time.Time      // End of the confirmation window on line.
+	timer                    timeshim.Timer // For the window or a retry, nil if neither is pending.
+	expiry                   timeshim.Timer // For the next address deadline, nil if none is pending.
 	generation               uint64
 	version, confirmed       Version
 	applied, touched, closed bool
@@ -156,8 +165,15 @@ func start(ctx context.Context, s Signal, o Config) (*Binding, error) {
 		o.Retry = time.Second
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	return &Binding{ctx: ctx, cancel: cancel, signal: s, opts: o, done: make(chan struct{})}, nil
+	return &Binding{ctx: ctx, cancel: cancel, signal: s, opts: o, wall: timeshim.Wall(o.Clock), line: timeshim.NewTimeline(o.Clock), done: make(chan struct{})}, nil
 }
+
+// moment is one reading of both times of a binding. Address deadlines are wall
+// times. The confirmation window and retries are durations, which setting the
+// wall clock must not change.
+type moment struct{ wall, line time.Time }
+
+func (b *Binding) now() moment { return moment{wall: b.wall.Now(), line: b.line.Check()} }
 
 func (b *Binding) watch() {
 	b.stop = context.AfterFunc(b.ctx, func() {
@@ -233,7 +249,7 @@ func (b *Binding) Path(f Family) Path {
 	case IPv6:
 		p = state.v6
 	}
-	if !live(p.ValidUntil, b.opts.Clock.Now()) {
+	if !live(p.ValidUntil, b.wall.Now()) {
 		return Path{}
 	}
 	return p
@@ -242,7 +258,7 @@ func (b *Binding) Path(f Family) Path {
 // Preferred reports whether new traffic may use a confirmed family.
 func (b *Binding) Preferred(f Family) bool {
 	p := b.Path(f)
-	return p.Address.IsValid() && live(p.PreferredUntil, b.opts.Clock.Now())
+	return p.Address.IsValid() && live(p.PreferredUntil, b.wall.Now())
 }
 
 // Refresh reads a new source snapshot. Snapshots equal after rounding
@@ -280,23 +296,23 @@ func (b *Binding) refresh(ctx context.Context, first bool) error {
 	}
 	b.offer(b.version+1, s)
 	out := s.clone()
-	now := b.opts.Clock.Now()
+	now := b.now()
 	err = b.send(ctx, Message{Version: b.version, Offer: &out})
 	b.schedule(now, false)
 	return err
 }
 
 func (b *Binding) offer(v Version, s Snapshot) {
-	now := b.opts.Clock.Now()
+	now := b.now()
 	p := s.paths()
 	if old := b.active.Load(); old != nil {
-		p.v4, p.v6 = retained(old.v4, p.v4, now), retained(old.v6, p.v6, now)
+		p.v4, p.v6 = retained(old.v4, p.v4, now.wall), retained(old.v6, p.v6, now.wall)
 		if p.server != old.server {
 			p.v4 = Path{}
 		}
 		b.active.Store(&p)
 	}
-	b.version, b.current, b.until, b.applied = v, s.clone(), now.Add(b.opts.Timeout), false
+	b.version, b.current, b.until, b.applied = v, s.clone(), now.line.Add(b.opts.Timeout), false
 }
 
 // Receive processes one whole message. True reports a verified current
@@ -349,7 +365,7 @@ func (b *Binding) receive(m Message) (bool, error) {
 		}
 	} else if !b.applied || !b.device.Verified() {
 		b.readbackFailed(ErrReadback)
-		b.schedule(b.opts.Clock.Now(), true)
+		b.schedule(b.now(), true)
 		return false, nil
 	}
 	if err := context.Cause(b.ctx); err != nil {
@@ -371,7 +387,7 @@ func (b *Binding) receive(m Message) (bool, error) {
 	}
 	b.active.Store(&p)
 	b.notify(b.current, b.version)
-	b.schedule(b.opts.Clock.Now(), false)
+	b.schedule(b.now(), false)
 	return true, nil
 }
 
@@ -385,7 +401,7 @@ func (b *Binding) readbackFailed(err error) {
 	b.applied = false
 	if b.confirmed == b.version {
 		b.confirmed = 0
-		b.until = b.opts.Clock.Now().Add(b.opts.Timeout)
+		b.until = b.line.Check().Add(b.opts.Timeout)
 		b.active.Store(nil)
 		b.notify(Snapshot{}, 0)
 	}
@@ -398,8 +414,8 @@ func (b *Binding) send(ctx context.Context, m Message) error {
 }
 
 func (b *Binding) confirmable() bool {
-	now := b.opts.Clock.Now()
-	return live(b.current.Expires4, now) && live(b.current.Valid6, now) && (b.confirmed == b.version || now.Before(b.until))
+	now := b.now()
+	return live(b.current.Expires4, now.wall) && live(b.current.Valid6, now.wall) && (b.confirmed == b.version || now.line.Before(b.until))
 }
 
 func (b *Binding) notify(s Snapshot, v Version) {
@@ -409,16 +425,16 @@ func (b *Binding) notify(s Snapshot, v Version) {
 }
 
 func (b *Binding) apply() error {
-	now := b.opts.Clock.Now()
+	now := b.now()
 	s := b.current.clone()
 	pending := b.confirmed != b.version
-	timedOut := pending && !now.Before(b.until)
+	timedOut := pending && !now.line.Before(b.until)
 	for _, f := range []Family{IPv4, IPv6} {
 		end := s.Expires4
 		if f == IPv6 {
 			end = s.Valid6
 		}
-		if !live(end, now) || timedOut && !b.Path(f).Address.IsValid() {
+		if !live(end, now.wall) || timedOut && !b.Path(f).Address.IsValid() {
 			s = s.without(f)
 		}
 	}
@@ -449,56 +465,76 @@ func (b *Binding) apply() error {
 	return nil
 }
 
-func (b *Binding) schedule(now time.Time, retry bool) {
+// schedule replaces the timers by those of the current state. What passed after
+// now, such as during a device installation, is due at once.
+func (b *Binding) schedule(now moment, retry bool) {
 	b.disarm()
+	generation := b.generation
+	fire := func() { b.fire(generation) }
+
 	var next time.Time
-	consider := func(t time.Time) {
-		if t.After(now) && (next.IsZero() || t.Before(next)) {
-			next = t
-		}
-	}
 	if retry {
-		consider(now.Add(b.opts.Retry))
+		next = now.line.Add(b.opts.Retry)
 	}
-	if b.confirmed != b.version {
-		consider(b.until)
+	// Without a surviving family the end of the window closes the binding,
+	// also if it was slept through and is noticed here first.
+	if b.confirmed != b.version && (b.until.After(now.line) || !b.surviving()) {
+		next = shorten(next, b.until)
 	}
-	if b.source == nil {
-		ends := []time.Time{b.current.Expires4, b.current.Valid6, b.current.Preferred6}
-		if a := b.active.Load(); a != nil {
-			ends = append(ends, a.v4.ValidUntil, a.v6.ValidUntil, a.v6.PreferredUntil)
-		}
-		for _, end := range ends {
-			consider(end)
-		}
+	if !next.IsZero() {
+		b.timer = b.opts.Clock.AfterFunc(next.Sub(b.line.Check()), fire)
 	}
-	if next.IsZero() {
+
+	if b.source != nil {
 		return
 	}
-	generation := b.generation
-	b.timer = timeshim.AfterFuncAt(b.opts.Clock, next, func() {
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		if b.closed || b.ctx.Err() != nil || b.generation != generation {
-			return
+	next = time.Time{}
+	ends := []time.Time{b.current.Expires4, b.current.Valid6, b.current.Preferred6}
+	if a := b.active.Load(); a != nil {
+		ends = append(ends, a.v4.ValidUntil, a.v6.ValidUntil, a.v6.PreferredUntil)
+	}
+	for _, end := range ends {
+		if end.After(now.wall) {
+			next = shorten(next, end)
 		}
-		if b.confirmed != b.version && !b.opts.Clock.Now().Before(b.until) && !b.Path(IPv4).Address.IsValid() && !b.Path(IPv6).Address.IsValid() {
-			b.finish(ErrTimeout)
-			return
-		}
-		if b.source != nil {
-			return
-		}
-		if err := b.apply(); err != nil {
-			b.finish(err)
-		}
-	})
+	}
+	if !next.IsZero() {
+		b.expiry = timeshim.AfterFuncAt(b.wall, next, fire)
+	}
+}
+
+// fire handles either timer unless the state has been scheduled anew since.
+func (b *Binding) fire(generation uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || b.ctx.Err() != nil || b.generation != generation {
+		return
+	}
+	if b.confirmed != b.version && !b.line.Check().Before(b.until) && !b.surviving() {
+		b.finish(ErrTimeout)
+		return
+	}
+	if b.source != nil {
+		return
+	}
+	if err := b.apply(); err != nil {
+		b.finish(err)
+	}
+}
+
+// surviving reports whether a family has a confirmed address.
+func (b *Binding) surviving() bool {
+	return b.Path(IPv4).Address.IsValid() || b.Path(IPv6).Address.IsValid()
 }
 
 func (b *Binding) disarm() {
 	if b.timer != nil {
 		b.timer.Stop()
 		b.timer = nil
+	}
+	if b.expiry != nil {
+		b.expiry.Stop()
+		b.expiry = nil
 	}
 	b.generation++
 }
