@@ -5,3 +5,14 @@
 .idea/
 go.work
 go.work.sum
+.DS_Store
+.vscode/
+.env
+*.exe~
+*.dll
+*.so
+*.dylib
+*.out
+coverage.*
+*.coverprofile
+profile.cov
