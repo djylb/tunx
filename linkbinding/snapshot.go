@@ -7,6 +7,17 @@
 // it accepts down to a whole second (Compose and the provider's source), so
 // a provider's Binding and Path, the wire value and the client agree, and a
 // change within the same second keeps the version.
+//
+// The provider offers a [Snapshot]. The client installs it, reads it back
+// and acknowledges its version, and the provider echoes that. Then each end
+// admits packets for the confirmed addresses: before forwarding a packet,
+// compare its local address with [Binding.Path]. The transport must be
+// ordered and authenticated and passes each message to [Binding.Receive]; a
+// new session needs a new channel.
+//
+// An address, gateway or IPv4 authority that changes loses its grant before
+// the new one is installed. A shorter lifetime counts at once, a longer one
+// after the confirmation. The other family keeps what was confirmed.
 package linkbinding
 
 import (

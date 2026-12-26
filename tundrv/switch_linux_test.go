@@ -17,6 +17,10 @@ import (
 
 // Keep the same TCP stream across route splitting, a rejected native add
 // and withdrawal of a second source. Both peers are real, bridged TUNs.
+//
+// Run it as root in a network namespace of its own: go test -tags
+// integration -c ./tundrv, then ./tundrv.test -test.run
+// '^TestSwitch(LiveTCP|PreferredSource)$'.
 func TestSwitchLiveTCP(t *testing.T) {
 	batchTCP(t, true, func(d *dev, client, server net.Conn) error {
 		index := d.Index()

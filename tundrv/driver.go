@@ -1,5 +1,24 @@
 // Package tundrv opens layer 3 packet devices and configures addresses,
 // routes and MTUs on Linux, macOS, FreeBSD, OpenBSD and Windows.
+//
+// Creating a device needs /dev/net/tun and CAP_NET_ADMIN on Linux, root on
+// macOS, FreeBSD and OpenBSD, and an elevated process on Windows;
+// [Driver.Detect] says what is missing. macOS names each interface itself.
+// FreeBSD and OpenBSD take tunN for a certain unit and tun%d for a free one.
+// Closing a device removes its interface.
+//
+// Windows also needs wintun.dll, next to the executable or in System32. To
+// put the signed file into the program, run scripts/fetch-wintun.sh in a
+// writable checkout before the build; it checks the checksums. Ship
+// tundrv/wintun/LICENSE-wintun.txt with it.
+//
+// Devices from [Driver.OpenTUN] implement tunx.Configurable and, on Linux,
+// macOS and Windows, tunx.Switcher. DNS servers of a plan go to
+// systemd-resolved on Linux, which has to run in the network namespace of
+// the device, to a supplemental resolver in the dynamic store on macOS, and
+// to the adapter on Windows 10 build 19041 or later. Plans without servers
+// need none of that. On Linux a device turns on the promotion of secondary
+// IPv4 addresses, so that addresses of one subnet can change.
 package tundrv
 
 import (

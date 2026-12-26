@@ -21,6 +21,9 @@ func switchTestName(suffix string) string {
 	return "tx-" + strings.ToLower(rand.Text()[:12])
 }
 
+// TestSwitchDNS changes the DNS servers of a real system. Run it as root
+// with TUNX_PRIVILEGED_CI=1 on a disposable one; on Linux it needs
+// systemd-resolved.
 func TestSwitchDNS(t *testing.T) {
 	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
 		t.Skip("needs a disposable host with a per-interface resolver")

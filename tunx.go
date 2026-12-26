@@ -1,5 +1,14 @@
 // Package tunx defines interfaces for packet and frame devices, LAN ports,
 // versioned address and route plans, and routing policy.
+//
+// A program holds a [Device], obtained from a driver, and asserts the
+// optional interfaces it needs: [Configurable] or [Switcher] for addresses
+// and routes, [BatchDevice] for several packets per call. Package tundrv
+// opens layer 3 devices, l2drv layer 2 devices on Linux, and routedrv the
+// [Router] and [Guard] of a routing policy.
+//
+// Plans carry a version that starts at 1 and grows with each new plan.
+// Repeat a failed plan with the same version.
 package tunx
 
 import (
@@ -24,6 +33,9 @@ const (
 // Device provides packet I/O on a virtual network interface. Read and Write move one
 // packet (L3) or frame (L2); Read may be called by one goroutine and
 // Write by another at once; Close ends a blocked Read.
+//
+// Give Read a buffer for the MTU and the link header. A packet that does not
+// fit is dropped and reported as io.ErrShortBuffer.
 type Device interface {
 	Read(b []byte) (int, error)
 	Write(b []byte) (int, error)
@@ -47,6 +59,13 @@ type Offload struct{ TSO, USO, GRO bool }
 // BatchDevice moves packets between a device and reusable caller-owned
 // buffers. Implementations may use bytes before offset for native headers.
 // Use offset >= Headroom. A reader and writer may operate concurrently.
+//
+// Reuse the buffers between calls. Buffers with at least max(MTU, 1500) + 64
+// bytes after the headroom are filled directly. For writing, use slice
+// headers of their own, restore them after each call, and leave spare
+// capacity behind each packet so that Linux can join segments. Handle the n
+// packets of a read before its error. A device from an inherited descriptor
+// has a BatchSize of 1 and no offloads.
 type BatchDevice interface {
 	Device
 	// BatchSize is the preferred number of buffers for one operation.
@@ -69,12 +88,20 @@ type BatchDevice interface {
 // (an interface its driver created): Configure sets exactly addrs and
 // routes on that interface and nothing else. A device handed in by a
 // platform is not Configurable: the platform applies them.
+//
+// Routes have masked destinations, addresses keep their host bits. Routes
+// are exclusive: one that exists already on the host is an error, not a
+// replacement. An empty plan removes what earlier plans installed.
 type Configurable interface {
 	Configure(version uint64, addrs []netip.Prefix, routes []Route) (Applied, error)
 }
 
 // Route is a direct route through the device. A valid Src requests the
 // preferred source address of locally originated packets matching Dst.
+//
+// On Linux Src must be a local address of the same family; include it in the
+// plan if the device is to own it. Drivers that cannot set it return an
+// error matching errors.ErrUnsupported.
 type Route struct {
 	Dst netip.Prefix
 	Src netip.Addr
@@ -130,7 +157,8 @@ type TunConfig struct {
 	// Name is the interface name; a %d in it is numbered by the driver
 	// (darwin names every utun itself).
 	Name string
-	MTU  int
+	// MTU is between 576 and 65535.
+	MTU int
 	// Forward marks a device the host forwards between it and its other
 	// interfaces. A driver whose system switches forwarding per
 	// interface (Windows) turns it on for this interface only, and only
@@ -250,7 +278,8 @@ type TUNOpener interface {
 // TUNFDOpener adopts an open layer 3 packet descriptor. On success the
 // device owns fd and closes it on Close. On error the caller retains fd.
 // Name and MTU describe the supplied device. The platform owns interface
-// configuration.
+// configuration. If an os.File owns the descriptor already, pass a
+// duplicate.
 type TUNFDOpener interface {
 	OpenTUNFD(fd int, c TunConfig, o FDOptions) (Device, error)
 }
@@ -318,7 +347,8 @@ type Router interface {
 	Close() error
 }
 
-// SourceRouter supports preferred sources on policy routes.
+// SourceRouter supports preferred sources on policy routes. The policy
+// router on Linux implements it.
 type SourceRouter interface {
 	Router
 	SetSourceRoutes(version uint64, via []Route, throw []netip.Prefix, gw4, gw6 netip.Addr) (Applied, error)
@@ -357,6 +387,10 @@ const RoutePriorityCount = 16
 
 // RouteConfig describes one host policy (one network namespace on Linux). Reserve disjoint
 // tables and priority bands for independently managed policies.
+//
+// Table and BlockTable are two different table IDs, and [RoutePriorityCount]
+// priorities follow PriorityBase. On macOS and Windows they are only the
+// identity of the policy, which has to be unique on the host.
 type RouteConfig struct {
 	Table, BlockTable uint32
 	PriorityBase      uint32

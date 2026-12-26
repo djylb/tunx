@@ -43,7 +43,9 @@ type Config struct {
 	// timeshim.Alarms between bindings to wake them together. On other clocks
 	// AfterFunc alone decides.
 	Clock timeshim.Clock
-	// Timeout is the confirmation window of one offer; zero means DefaultTimeout.
+	// Timeout is the confirmation window of one offer; zero means
+	// DefaultTimeout. When it ends, the pending addresses are withdrawn, and
+	// the binding closes if no family is left.
 	Timeout time.Duration
 	// Retry separates attempts after a failed install or a missing receipt;
 	// zero means one second.

@@ -1,5 +1,53 @@
 // Package routedrv supplies platform factories for device routing policies
 // and DNS and egress guards. These facilities are available on Linux, macOS and Windows.
+//
+// # Order
+//
+// Use one tunx.RouteConfig for everything. [Claim] first: it removes what a
+// crashed run left. Then open the [Guard], then a [Router] for the tunnel.
+// At the end close the routers, then the guard, then release the claim. If
+// only the cleanup is wanted, call [Recover].
+//
+// Every socket that carries the tunnel needs [BindSocket], in the Control of
+// net.Dialer and net.ListenConfig, also after a reconnect and for
+// unconnected UDP. List the peers in TransportPeers: a route that covers one
+// gets an exception for it. Run Router.Watch while the policy is active. It
+// repairs missing routes; on macOS and Windows it also checks the guard.
+//
+// A throw prefix stays on the path of the host. The longer prefix wins, and
+// throw wins a tie.
+//
+// # Systems
+//
+// Linux uses a routing table of its own and policy rules, and marks the
+// transport sockets. The guard sends DNS into the tunnel and blocks the rest
+// with an unreachable table. Routers of one claim share the rules and one
+// guard. Several programs in a network namespace need separate tables and
+// priorities. [TableRouter] opens routers for route sets with separate
+// owners.
+//
+// macOS uses the main table and binds the transport sockets to the uplink.
+// The guard is a PF anchor below "tunx/", which is reserved for this
+// package. Its hook is the first filter rule, is restored after a reload of
+// the ruleset and stays, empty, after the cleanup. PF must not skip the
+// uplink.
+//
+// Windows uses IP Helper routes, sets the metric of the tunnel interface to
+// 1 while it has a plan, and binds the transport sockets to the uplink. The
+// guard is a set of WFP filters. They survive the process until [Claim] or
+// [Recover] removes them.
+//
+// On macOS and Windows a foreign host route that cannot be overridden is an
+// error. If the routes cannot be removed at the end, journal and guard stay
+// for the next recovery.
+//
+// # Guard
+//
+// It blocks DNS on port 53 past the tunnel. With the kill switch it blocks
+// everything else too, on macOS and Windows also the LAN; loopback, the
+// tunnel and the transport peers stay open, on macOS neighbor discovery and
+// DHCP as well. Windows permits the peers to the executable of the guard
+// only, macOS to all processes of its user.
 package routedrv
 
 import (
@@ -81,6 +129,13 @@ func BindSocket(c tunx.RouteConfig, network string, uplink int, conn syscall.Raw
 // UpdatePolicy replaces both live settings for the claim identified by its
 // original configuration. It also works before opening a router. Keep the
 // claim and guard open and repeat an interrupted change to finish it.
+//
+// next replaces the whole policy: a nil peer list removes all peers. Invalid
+// settings fail before any change. When TunnelLocal changes, other traffic
+// of the host is blocked for a moment, also without a guard, so expect
+// unrelated connections to pause. If that is interrupted, the error says
+// whether the block is in place; keep the claim and call again with the same
+// policy.
 func UpdatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 	return updatePolicy(c, next)
 }
