@@ -58,14 +58,15 @@ func (b *Tree) Emit(p netip.Prefix, via bool, out *[]netip.Prefix) {
 // Except appends the parts of p outside Local subtrees.
 func (b *Tree) Except(p netip.Prefix, out *[]netip.Prefix) {
 	addr := p.Addr().AsSlice()
+	node := b
 	for i := range p.Bits() {
-		if b == nil {
+		if node == nil {
 			break
 		}
-		if b.Local {
+		if node.Local {
 			return
 		}
-		b = b.Child[addr[i/8]>>(7-i%8)&1]
+		node = node.Child[addr[i/8]>>(7-i%8)&1]
 	}
-	b.Emit(p, true, out)
+	node.Emit(p, true, out)
 }
