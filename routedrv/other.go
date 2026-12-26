@@ -29,5 +29,5 @@ func bindSocket(_ tunx.RouteConfig, _ string, _ int, _ syscall.RawConn) error {
 	return tunx.ErrNoDriver
 }
 
-func setTransportPeers(tunx.RouteConfig, []netip.AddrPort) error   { return tunx.ErrNoDriver }
+func updatePolicy(tunx.RouteConfig, tunx.RoutePolicy) error        { return tunx.ErrNoDriver }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, tunx.ErrNoDriver }

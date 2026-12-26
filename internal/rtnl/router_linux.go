@@ -17,6 +17,7 @@ import (
 	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/ifplan"
 	"github.com/djylb/tunx/internal/prefixes"
+	"github.com/djylb/tunx/internal/routepolicy"
 )
 
 // Rule priorities of the intercept policy (before the main table's 32766),
@@ -53,19 +54,20 @@ type Router struct {
 
 // OpenRouter binds the interface and policy sockets in the calling namespace.
 // Routers from the same factory share rule references.
-func OpenRouter(name string, c tunx.RouteConfig, shared *Rules) (*Router, error) {
-	return openRouter(name, c, false, shared)
+func (rs *Rules) OpenRouter(name string) (*Router, error) {
+	return openRouter(name, rs.cfg, false, rs)
 }
 
 // OpenTableRouter opens the router of owner table table; a table has one
 // open router at a time. It shares the suppress rule and transport peers
 // of the policy; its peer exceptions are throw routes in its own table.
-func OpenTableRouter(name string, c tunx.RouteConfig, table uint32, shared *Rules) (*Router, error) {
+func (rs *Rules) OpenTableRouter(name string, table uint32) (*Router, error) {
+	c := rs.cfg
 	if !c.OwnerTables.Contains(table) {
 		return nil, fmt.Errorf("tunx: table %d is not an owner table", table)
 	}
 	c.Table = table
-	return openRouter(name, c, true, shared)
+	return openRouter(name, c, true, rs)
 }
 
 func openRouter(name string, c tunx.RouteConfig, owner bool, shared *Rules) (*Router, error) {
@@ -92,10 +94,6 @@ func openRouter(name string, c tunx.RouteConfig, owner bool, shared *Rules) (*Ro
 				return nil, fmt.Errorf("tunx: owner table %d is in use", c.Table)
 			}
 		}
-	}
-	if !shared.initialized {
-		shared.peers = slices.Clone(c.TransportPeers)
-		shared.initialized = true
 	}
 	shared.routers[r] = true
 	shared.mu.Unlock()
@@ -161,7 +159,7 @@ func (rs *Rules) planPeers() {
 			if path.throw {
 				continue
 			}
-			for _, peer := range rs.peers {
+			for _, peer := range rs.live.TransportPeers {
 				a := peer.Addr()
 				if path.dst.Contains(a) {
 					hosts[policyRoute{dst: netip.PrefixFrom(a, a.BitLen()), throw: true}] = true
@@ -172,7 +170,7 @@ func (rs *Rules) planPeers() {
 	rs.hosts.want = hosts
 	for r := range rs.routers {
 		if r.owner {
-			r.want = peerThrows(r.plan, rs.peers)
+			r.want = peerThrows(r.plan, rs.live.TransportPeers)
 			continue
 		}
 		r.want = r.plan
@@ -243,62 +241,56 @@ func (r *Router) peerFamily(fam uint8, c *tunx.RouteCheck) error {
 			delete(member.owned, path)
 		}
 	}
-	return hosts.apply(fam == unix.AF_INET, policyOps{
+	return hosts.apply(fam == unix.AF_INET, r.shared.ops.routes(r, fam), c)
+}
+
+func (r *Router) routeOps(fam uint8) policyOps {
+	return policyOps{
 		read: func() (policySnapshot, error) { return r.snapshot(fam) },
-		change: func(path policyRoute, add bool) error {
+		change: func(p policyRoute, add bool) error {
 			typ := uint16(unix.RTM_DELROUTE)
 			if add {
 				typ = unix.RTM_NEWROUTE
 			}
-			return r.route(typ, path)
+			return r.route(typ, p)
 		},
-	}, c)
+	}
 }
 
-// SetTransportPeers updates the claim's host exceptions. Marked sockets
-// already have the guard's transport permission on Linux.
-func (r *Router) SetTransportPeers(peers []netip.AddrPort) error {
+// UpdatePolicy changes the settings shared by every router and the guard.
+func (r *Router) UpdatePolicy(next tunx.RoutePolicy) error {
 	rs := r.shared
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
 	if r.fd <= 0 {
 		return net.ErrClosed
 	}
-	return rs.setTransportPeers(r.cfg, peers)
+	return rs.updatePolicy(next)
 }
 
-// SetTransportPeers updates the policy before any device has been opened.
-func (rs *Rules) SetTransportPeers(cfg tunx.RouteConfig, peers []netip.AddrPort) error {
+// UpdatePolicy also works before any device has opened.
+func (rs *Rules) UpdatePolicy(next tunx.RoutePolicy) error {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	rs.initialized = true
-	return rs.setTransportPeers(cfg, peers)
+	return rs.updatePolicy(next)
 }
 
-func (rs *Rules) setTransportPeers(cfg tunx.RouteConfig, peers []netip.AddrPort) error {
-	cfg.TransportPeers = slices.Clone(peers)
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-
-	old := rs.peers
-	apply := func(list []netip.AddrPort) error {
-		rs.peers = list
-		rs.planPeers()
-		errs := make([]error, 0, len(rs.routers))
-		for member := range rs.routers {
-			_, err := member.reconcile()
-			errs = append(errs, err)
-		}
-		return errors.Join(errs...)
-	}
-	if err := apply(slices.Concat(old, cfg.TransportPeers)); err != nil {
-		return errors.Join(err, apply(old))
-	}
-	if err := apply(cfg.TransportPeers); err != nil {
-		return errors.Join(err, apply(old))
-	}
-	return nil
+func (rs *Rules) updatePolicy(next tunx.RoutePolicy) error {
+	return rs.live.Update(next, routepolicy.Ops{
+		Tighten: rs.tighten,
+		Routes: func() error {
+			rs.planPeers()
+			errs := make([]error, 0, len(rs.routers))
+			for member := range rs.routers {
+				_, err := member.reconcile()
+				errs = append(errs, err)
+			}
+			return errors.Join(errs...)
+		},
+		// Marked sockets already bypass the policy.
+		Permit: func([]netip.AddrPort) error { return nil },
+		Finish: rs.finish,
+	})
 }
 
 // Close releases all owned items and the namespace-bound socket.
@@ -318,7 +310,7 @@ func (r *Router) Close() error {
 		return errors.Join(err, restore)
 	}
 	delete(r.shared.routers, r)
-	err := errors.Join(r.w.close(), unix.Close(r.fd))
+	err := errors.Join(r.shared.detach(r.fd), r.w.close(), unix.Close(r.fd))
 	r.fd = 0
 	return err
 }
@@ -424,16 +416,7 @@ func (r *Router) reconcileFamily(fam uint8, c *tunx.RouteCheck) error {
 			return err
 		}
 	}
-	ops := policyOps{
-		read: func() (policySnapshot, error) { return r.snapshot(fam) },
-		change: func(p policyRoute, add bool) error {
-			typ := uint16(unix.RTM_DELROUTE)
-			if add {
-				typ = unix.RTM_NEWROUTE
-			}
-			return r.route(typ, p)
-		},
-	}
+	ops := r.shared.ops.routes(r, fam)
 	err := r.apply(fam == unix.AF_INET, ops, c)
 	used := false
 	for p := range r.plan {
@@ -454,13 +437,25 @@ func (r *Router) reconcileFamily(fam uint8, c *tunx.RouteCheck) error {
 }
 
 func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
-	have, readErr := policyRules(r.fd, fam)
+	have, readErr := r.shared.ops.read(r.fd, fam)
 	if readErr != nil {
 		return readErr
 	}
 	var errs []error
 	keys := r.ruleKeys(fam)
 	changed := false
+	// A removed shortcut is absent from keys. Release each router's
+	// reference, including those held by owner tables.
+	for k := range r.rules {
+		if k.fam != fam || used && slices.Contains(keys, k) {
+			continue
+		}
+		if err := r.shared.release(r.fd, k); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		delete(r.rules, k)
+	}
 	for _, k := range keys {
 		switch {
 		case used && !r.rules[k]:
@@ -472,22 +467,16 @@ func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
 			r.rules[k] = true
 		case used && !have[k]:
 			changed = true
-			err := k.request(r.fd, unix.RTM_NEWRULE)
+			err := r.shared.ops.request(k, r.fd, unix.RTM_NEWRULE)
 			if err == nil {
 				c.Rules = true
 			} else if !errors.Is(err, unix.EEXIST) {
 				errs = append(errs, err)
 			}
-		case !used && r.rules[k]:
-			if err := r.shared.release(r.fd, k); err != nil {
-				errs = append(errs, err)
-				continue
-			}
-			delete(r.rules, k)
 		}
 	}
 	if used && changed {
-		found, err := policyRules(r.fd, fam)
+		found, err := r.shared.ops.read(r.fd, fam)
 		if err != nil {
 			return errors.Join(errors.Join(errs...), err)
 		}
@@ -501,10 +490,12 @@ func (r *Router) applyRules(fam uint8, used bool, c *tunx.RouteCheck) error {
 }
 
 func (r *Router) ruleKeys(fam uint8) []ruleKey {
+	cfg := r.cfg
+	cfg.TunnelLocal = r.shared.live.TunnelLocal
 	if r.owner {
-		return tableRules(r.cfg, fam, prioOwner)
+		return tableRules(cfg, fam, prioOwner)
 	}
-	return routerRules(r.cfg, fam)
+	return routerRules(cfg, fam)
 }
 
 func policyRules(fd int, fam uint8) (map[ruleKey]bool, error) {

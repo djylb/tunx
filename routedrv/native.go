@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/djylb/tunx"
+	"github.com/djylb/tunx/internal/routepolicy"
 )
 
 // Link is an ifindex on Darwin and a NET_LUID on Windows.
@@ -56,20 +57,22 @@ type nativeOps struct {
 	change         func(nativeRoute, bool, uint32) error
 	linkID         func(string) (uint64, error)
 	metric         func(*policy, uint64, bool, bool) error
+	replace        func(*firewall, *policy, []netip.AddrPort, bool) error
+	closeGuard     func(*firewall, *policy) error
 	scopedDefaults bool
 }
 
 type policy struct {
 	sync.Mutex
-	ops            nativeOps
-	cfg            tunx.RouteConfig
-	writeJournal   func([]byte) error
-	store          policyStore
-	log            journal
-	links          map[uint64]*nativeRouter
-	guard          *nativeGuard
-	transportPeers []netip.AddrPort
-	released       bool
+	ops          nativeOps
+	cfg          tunx.RouteConfig
+	writeJournal func([]byte) error
+	store        policyStore
+	log          journal
+	links        map[uint64]*nativeRouter
+	guard        *nativeGuard
+	live         routepolicy.State
+	released     bool
 }
 
 var claims = struct {
@@ -95,8 +98,9 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 		return nil, Swept{}, err
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
-	p := &policy{cfg: c, transportPeers: c.TransportPeers, store: store, writeJournal: store.write, links: make(map[uint64]*nativeRouter)}
+	p := &policy{cfg: c, live: routepolicy.State{RoutePolicy: c.RoutePolicy}, store: store, writeJournal: store.write, links: make(map[uint64]*nativeRouter)}
 	p.ops = nativeOps{
+		replace: (*firewall).replace, closeGuard: (*firewall).close,
 		read: readTable, change: changeRoute, linkID: interfaceID,
 		metric: (*policy).setMetric, scopedDefaults: runtime.GOOS == "darwin",
 	}
@@ -318,7 +322,7 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			locals = append(locals, row.Dst)
 		}
 	}
-	dst, overlap, err := r.plan.destinations(v4, locals, reserved, p.cfg.TunnelLocal)
+	dst, overlap, err := r.plan.destinations(v4, locals, reserved, p.live.TunnelLocal)
 	if err != nil {
 		return err
 	}
@@ -533,8 +537,8 @@ func (r *nativeRouter) Close() error {
 type nativeGuard struct {
 	p *policy
 
-	firewall      firewall
-	block, closed bool
+	firewall                 firewall
+	block, closed, temporary bool
 	// failed is the last check error reported; a repeat is not.
 	failed string
 }
@@ -559,7 +563,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 		}
 		g := &nativeGuard{p: p}
 		if err = g.install(block); err != nil {
-			return nil, errors.Join(err, g.firewall.close(p))
+			return nil, errors.Join(err, p.ops.closeGuard(&g.firewall, p))
 		}
 		p.guard = g
 		return g, nil
@@ -567,7 +571,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 }
 
 func (g *nativeGuard) install(block bool) error {
-	if err := g.firewall.replace(g.p, g.p.transportPeers, block); err != nil {
+	if err := g.p.ops.replace(&g.firewall, g.p, g.p.live.TransportPeers, block || g.p.live.Pending); err != nil {
 		return err
 	}
 	g.block = block
@@ -595,7 +599,7 @@ func (g *nativeGuard) Close() error {
 	if g.p.released {
 		return net.ErrClosed
 	}
-	if err := g.firewall.close(g.p); err != nil {
+	if err := g.p.ops.closeGuard(&g.firewall, g.p); err != nil {
 		return err
 	}
 	g.closed = true

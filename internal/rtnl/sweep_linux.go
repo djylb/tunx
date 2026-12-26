@@ -7,13 +7,13 @@ import (
 	"fmt"
 	"io/fs"
 	"math"
-	"net/netip"
 	"slices"
 	"sync"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/djylb/tunx"
+	"github.com/djylb/tunx/internal/routepolicy"
 )
 
 // Claim reserves the configured priority band in the calling namespace.
@@ -50,9 +50,11 @@ func SweepWithin(c tunx.RouteConfig, free func(table uint32) bool) (rules, route
 		return 0, 0, err
 	}
 	defer func() { _ = unix.Close(fd) }()
+	// The last live policy may differ from the startup configuration.
+	c.TunnelLocal = false
 	var errs []error
 	for _, fam := range []uint8{unix.AF_INET, unix.AF_INET6} {
-		expected := map[uint32]ruleKey{}
+		expected := map[uint32]ruleKey{c.PriorityBase + prioTransition: transitionRule(c, fam)}
 		for _, group := range [][]ruleKey{routerRules(c, fam), dnsRules(c), blockRules(c)} {
 			for _, r := range group {
 				if r.fam == fam {
@@ -162,24 +164,34 @@ func dump(fd int, get, want uint16, fam uint8) ([][]byte, error) {
 // user and removed by its last, so one Router's removal never takes
 // another's rule away. One Rules serves all Routers of a table.
 type Rules struct {
-	mu          sync.Mutex
-	routers     map[*Router]bool
-	peers       []netip.AddrPort
-	hosts       policyState
-	initialized bool
-	n           map[ruleKey]int
+	mu      sync.Mutex
+	routers map[*Router]bool
+	cfg     tunx.RouteConfig
+	live    routepolicy.State
+	guard   *Guard
+	hosts   policyState
+	ops     ruleOps
+	n       map[ruleKey]int
 }
 
-// NewRules returns an empty rule count.
-func NewRules() *Rules {
-	return &Rules{n: map[ruleKey]int{}, routers: make(map[*Router]bool), hosts: policyState{owned: make(map[policyRoute]bool)}}
+// NewRules shares the live policy across the claim's routers and guard.
+func NewRules(c tunx.RouteConfig) *Rules {
+	return &Rules{cfg: c, live: routepolicy.State{RoutePolicy: c.RoutePolicy},
+		ops: ruleOps{read: policyRules, request: ruleKey.request, routes: (*Router).routeOps},
+		n:   map[ruleKey]int{}, routers: make(map[*Router]bool), hosts: policyState{owned: make(map[policyRoute]bool)}}
+}
+
+type ruleOps struct {
+	routes  func(*Router, uint8) policyOps
+	read    func(int, uint8) (map[ruleKey]bool, error)
+	request func(ruleKey, int, uint16) error
 }
 
 type ruleKey struct {
 	prio, table, mark, mask uint32
 	fam, proto              uint8
 	invert                  bool
-	suppress                bool
+	suppress, unreachable   bool
 }
 
 // acquire adds rule k for one more user (the kernel's copy on the
@@ -187,7 +199,7 @@ type ruleKey struct {
 // swept the band: it can only be this process's).
 func (rs *Rules) acquire(fd int, k ruleKey) error {
 	if rs.n[k] == 0 {
-		if err := k.request(fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := rs.ops.request(k, fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
 			return err
 		}
 	}
@@ -201,7 +213,7 @@ func (rs *Rules) release(fd int, k ruleKey) error {
 	case 0:
 		return nil
 	case 1:
-		if err := k.request(fd, unix.RTM_DELRULE); err != nil && !errors.Is(err, unix.ENOENT) {
+		if err := rs.setRule(fd, k, false); err != nil {
 			return err
 		}
 		delete(rs.n, k)
@@ -214,12 +226,12 @@ func (rs *Rules) release(fd int, k ruleKey) error {
 // parseRule accepts only selectors emitted by ruleKey.request. Kernel dump
 // defaults are normalized, and unknown selectors leave the rule untouched.
 func parseRule(b []byte) (ruleKey, bool) {
-	if len(b) < sizeofRuleHdr || b[7] != unix.FR_ACT_TO_TBL {
+	if len(b) < sizeofRuleHdr || b[7] != unix.FR_ACT_TO_TBL && b[7] != unix.FR_ACT_UNREACHABLE {
 		return ruleKey{}, false
 	}
 	flags := ne.Uint32(b[8:])
 	exact := b[1] == 0 && b[2] == 0 && b[3] == 0 && flags&^uint32(fibRuleInvert) == 0
-	r := ruleKey{fam: b[0], table: uint32(b[4]), invert: flags&fibRuleInvert != 0}
+	r := ruleKey{fam: b[0], unreachable: b[7] == unix.FR_ACT_UNREACHABLE, table: uint32(b[4]), invert: flags&fibRuleInvert != 0}
 	var priority, dport, portMask, static bool
 	for a := b[sizeofRuleHdr:]; len(a) > 0; {
 		if len(a) < 4 {

@@ -22,11 +22,11 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
 	return func(name string) (tunx.Router, error) {
-		cfg, rules, err := claimedLinux(c)
+		rules, err := claimedLinux(c)
 		if err != nil {
 			return nil, err
 		}
-		r, err := rtnl.OpenRouter(name, cfg, rules)
+		r, err := rules.OpenRouter(name)
 		if err != nil {
 			return nil, err
 		}
@@ -46,11 +46,11 @@ func tableRouter(c tunx.RouteConfig) (tunx.TableRouterFunc, error) {
 		if !c.OwnerTables.Contains(table) {
 			return nil, fmt.Errorf("tunx: table %d is not an owner table", table)
 		}
-		cfg, rules, err := claimedLinux(c)
+		rules, err := claimedLinux(c)
 		if err != nil {
 			return nil, err
 		}
-		r, err := rtnl.OpenTableRouter(name, cfg, table, rules)
+		r, err := rules.OpenTableRouter(name, table)
 		if err != nil {
 			return nil, err
 		}
@@ -73,11 +73,11 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
 	return func(block bool) (tunx.Guard, error) {
-		cfg, _, err := claimedLinux(c)
+		rules, err := claimedLinux(c)
 		if err != nil {
 			return nil, err
 		}
-		g, err := rtnl.OpenGuard(cfg, block)
+		g, err := rules.OpenGuard(block)
 		if err != nil {
 			return nil, err
 		}
@@ -104,7 +104,7 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
 	linuxClaims.Lock()
-	linuxClaims.policies[id] = linuxPolicy{cfg: c, rules: rtnl.NewRules()}
+	linuxClaims.policies[id] = linuxPolicy{cfg: c, rules: rtnl.NewRules(c)}
 	linuxClaims.Unlock()
 	return sync.OnceFunc(func() {
 		linuxClaims.Lock()
@@ -137,11 +137,11 @@ func bindSocket(c tunx.RouteConfig, _ string, _ int, conn syscall.RawConn) error
 	})
 }
 
-func setTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
-	cfg, rules, err := claimedLinux(c)
+func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
+	rules, err := claimedLinux(c)
 	if err != nil {
 		return err
 	}
-	return rules.SetTransportPeers(cfg, peers)
+	return rules.UpdatePolicy(next)
 }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, nil }

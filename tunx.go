@@ -301,9 +301,9 @@ type Router interface {
 	// (through gw4/gw6 for their family when valid, else as device
 	// routes), throw ranges fall back to the host's routes.
 	Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (Applied, error)
-	// SetTransportPeers replaces the transport endpoints for the routing policy
-	// and its guard. A failed update restores the previous desired endpoints.
-	SetTransportPeers(peers []netip.AddrPort) error
+	// UpdatePolicy replaces the claim's local routing and transport endpoints.
+	// Repeat a failed change to finish it under the stricter guard.
+	UpdatePolicy(next RoutePolicy) error
 	// Routes reads the installed policy back from the system, installs
 	// again what someone else removed, and reports it with the host's
 	// specific main-table routes that overlap a via range. The
@@ -340,8 +340,7 @@ type RouteCheck struct {
 	Restored []netip.Prefix
 	// Local are specific main-table routes of other interfaces
 	// overlapping a via range other than a default
-	// route: they keep the host's route, so their addresses are not
-	// routed out the interface.
+	// route. TunnelLocal can override them.
 	Local []netip.Prefix
 	// Rules: the policy's rules were missing and are installed again.
 	Rules bool
@@ -365,23 +364,37 @@ type RouteConfig struct {
 	// from Table and BlockTable. Recovery removes every route in them.
 	OwnerTables TableRange
 	Mark        Mark
-	TunnelLocal bool
-	// TransportPeers identifies the TCP and UDP endpoints that carry the tunnel.
-	// Covered endpoints get host route exceptions. macOS and Windows also
-	// permit them through the exit guard. Linux uses the socket mark.
-	TransportPeers []netip.AddrPort
+	RoutePolicy
 	// Report receives guard repairs and errors; a check error equal to the
 	// previous one is not reported again until a check succeeds. It may
 	// be nil.
 	Report func(restored int, err error)
 }
 
-// Validate checks the configuration before a claim or any kernel change.
-func (c RouteConfig) Validate() error {
+// RoutePolicy contains the settings that can change during a claim.
+type RoutePolicy struct {
+	// TunnelLocal gives tunnel routes precedence over specific host networks.
+	TunnelLocal bool
+	// TransportPeers identifies the TCP and UDP endpoints that carry the tunnel.
+	// Covered endpoints get host route exceptions. macOS and Windows also
+	// permit them through the exit guard. Linux uses the socket mark.
+	TransportPeers []netip.AddrPort
+}
+
+// Validate checks transport endpoints before an update.
+func (c RoutePolicy) Validate() error {
 	for _, peer := range c.TransportPeers {
 		if !peer.IsValid() || peer.Port() == 0 || peer.Addr().IsUnspecified() || peer.Addr().IsMulticast() || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
 			return fmt.Errorf("tunx: invalid transport peer %v", peer)
 		}
+	}
+	return nil
+}
+
+// Validate checks the configuration before a claim or any kernel change.
+func (c RouteConfig) Validate() error {
+	if err := c.RoutePolicy.Validate(); err != nil {
+		return err
 	}
 	for _, t := range [...]uint32{c.Table, c.BlockTable} {
 		switch t {

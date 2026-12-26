@@ -245,7 +245,7 @@ func withRouterInterface(t *testing.T, name string, f func(*net.Interface) error
 func TestRouterInNetns(t *testing.T) {
 	withRouterInterface(t, "t-rt1", func(ifi *net.Interface) error {
 		const table, mark, mask = 100, 0x77, 0xff
-		r, err := OpenRouter("t-rt1", testConfig(table, table+1, mark, mask), NewRules())
+		r, err := NewRules(testConfig(table, table+1, mark, mask)).OpenRouter("t-rt1")
 		if err != nil {
 			return err
 		}

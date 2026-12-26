@@ -47,8 +47,8 @@ func TestOwnerTableInNetns(t *testing.T) {
 		if err := cfg.Validate(); err != nil {
 			return err
 		}
-		shared := NewRules()
-		primary, err := OpenRouter("t-ot1", cfg, shared)
+		shared := NewRules(cfg)
+		primary, err := shared.OpenRouter("t-ot1")
 		if err != nil {
 			return err
 		}
@@ -56,14 +56,14 @@ func TestOwnerTableInNetns(t *testing.T) {
 		if _, err := primary.Set(1, []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}, nil, netip.Addr{}, netip.Addr{}); err != nil {
 			return err
 		}
-		if _, err := OpenTableRouter("t-ot2", cfg, 110, shared); err == nil {
+		if _, err := shared.OpenTableRouter("t-ot2", 110); err == nil {
 			return errors.New("opened the policy table as an owner table")
 		}
-		owner, err := OpenTableRouter("t-ot2", cfg, 121, shared)
+		owner, err := shared.OpenTableRouter("t-ot2", 121)
 		if err != nil {
 			return err
 		}
-		if _, err := OpenTableRouter("t-ot1", cfg, 121, shared); err == nil {
+		if _, err := shared.OpenTableRouter("t-ot1", 121); err == nil {
 			return errors.New("opened a second router of an owner table")
 		}
 		host := netip.MustParsePrefix("10.40.1.5/32")
@@ -80,7 +80,7 @@ func TestOwnerTableInNetns(t *testing.T) {
 			return errors.New("a marked socket took the owner table")
 		}
 		// A transport peer in an owner range keeps the host's path.
-		if err := shared.SetTransportPeers(cfg, []netip.AddrPort{netip.AddrPortFrom(host.Addr(), 443)}); err != nil {
+		if err := shared.UpdatePolicy(tunx.RoutePolicy{TransportPeers: []netip.AddrPort{netip.AddrPortFrom(host.Addr(), 443)}}); err != nil {
 			return err
 		}
 		// The throws of both tables resume the host's lookup, which has
@@ -88,7 +88,7 @@ func TestOwnerTableInNetns(t *testing.T) {
 		if got, err := source("10.40.1.5", 0); err == nil {
 			return fmt.Errorf("peer took a tunnel route from %v", got)
 		}
-		if err := shared.SetTransportPeers(cfg, nil); err != nil {
+		if err := shared.UpdatePolicy(tunx.RoutePolicy{}); err != nil {
 			return err
 		}
 		if got, err := source("10.40.1.5", 0); err != nil || got != netip.MustParseAddr("10.8.0.1") {
@@ -119,7 +119,7 @@ func TestOwnerTableInNetns(t *testing.T) {
 			return fmt.Errorf("owner close took the primary's suppress rule (%w)", err)
 		}
 		// A crashed owner leaves its rule and routes: Sweep removes them.
-		left, err := OpenTableRouter("t-ot2", cfg, 123, NewRules())
+		left, err := NewRules(cfg).OpenTableRouter("t-ot2", 123)
 		if err != nil {
 			return err
 		}

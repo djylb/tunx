@@ -78,10 +78,11 @@ func BindSocket(c tunx.RouteConfig, network string, uplink int, conn syscall.Raw
 	return bindSocket(c, network, uplink, conn)
 }
 
-// SetTransportPeers updates the claimed policy and its guard before the
-// caller connects or sends datagrams to these endpoints.
-func SetTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
-	return setTransportPeers(c, peers)
+// UpdatePolicy replaces both live settings for the claim identified by its
+// original configuration. It also works before opening a router. Keep the
+// claim and guard open and repeat an interrupted change to finish it.
+func UpdatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
+	return updatePolicy(c, next)
 }
 
 // TransportInterface returns the physical interface index used by BindSocket.

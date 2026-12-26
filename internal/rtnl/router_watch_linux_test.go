@@ -24,7 +24,7 @@ import (
 func TestRouterWatchInNetns(t *testing.T) {
 	withRouterInterface(t, "t-rw1", func(ifi *net.Interface) error {
 		const table, mark, mask = 102, 0x77, 0xff
-		r, err := OpenRouter("t-rw1", testConfig(table, table+1, mark, mask), NewRules())
+		r, err := NewRules(testConfig(table, table+1, mark, mask)).OpenRouter("t-rw1")
 		if err != nil {
 			return err
 		}

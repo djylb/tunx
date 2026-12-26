@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/internal/testkit"
 )
 
@@ -51,7 +52,7 @@ func TestRouterRoutesInNetns(t *testing.T) {
 			return err
 		}
 		const table, mark, mask = 101, 0x77, 0xff
-		r, err := OpenRouter("t-rr1", testConfig(table, table+1, mark, mask), NewRules())
+		r, err := NewRules(testConfig(table, table+1, mark, mask)).OpenRouter("t-rr1")
 		if err != nil {
 			return err
 		}
@@ -117,7 +118,7 @@ func TestPeerHostRollbackInNetns(t *testing.T) {
 			return policyRoute{dst: netip.PrefixFrom(a.Addr(), 128), throw: true}
 		}
 		cfg.TransportPeers = []netip.AddrPort{first}
-		r, err := OpenRouter(link.Name, cfg, NewRules())
+		r, err := NewRules(cfg).OpenRouter(link.Name)
 		if err != nil {
 			return err
 		}
@@ -128,7 +129,7 @@ func TestPeerHostRollbackInNetns(t *testing.T) {
 		if err = r.route(unix.RTM_NEWROUTE, policyRoute{dst: host(second).dst, throw: true}); err != nil {
 			return err
 		}
-		if err = r.SetTransportPeers([]netip.AddrPort{second}); !errors.Is(err, unix.EEXIST) {
+		if err = r.UpdatePolicy(tunx.RoutePolicy{TransportPeers: []netip.AddrPort{second}}); !errors.Is(err, unix.EEXIST) {
 			return fmt.Errorf("expected peer collision: %w", err)
 		}
 		snapshot, err := r.snapshot(unix.AF_INET6)
@@ -138,7 +139,7 @@ func TestPeerHostRollbackInNetns(t *testing.T) {
 		if err = r.route(unix.RTM_DELROUTE, policyRoute{dst: host(second).dst, throw: true}); err != nil {
 			return err
 		}
-		if err = r.SetTransportPeers([]netip.AddrPort{second}); err != nil {
+		if err = r.UpdatePolicy(tunx.RoutePolicy{TransportPeers: []netip.AddrPort{second}}); err != nil {
 			return err
 		}
 		snapshot, err = r.snapshot(unix.AF_INET6)

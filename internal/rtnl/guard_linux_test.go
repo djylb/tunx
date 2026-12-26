@@ -101,7 +101,8 @@ func TestGuardInNetns(t *testing.T) {
 		if err := check("before", open); err != nil {
 			return err
 		}
-		g, err := OpenGuard(testConfig(table, block, mark, 0xffffffff), true)
+		shared := NewRules(testConfig(table, block, mark, 0xffffffff))
+		g, err := shared.OpenGuard(true)
 		if err != nil {
 			return err
 		}
@@ -124,7 +125,7 @@ func TestGuardInNetns(t *testing.T) {
 			_ = g.Close()
 			return err
 		}
-		r, err := OpenRouter("t-gd1", testConfig(table, table+1, mark, 0xffffffff), NewRules())
+		r, err := shared.OpenRouter("t-gd1")
 		if err != nil {
 			_ = g.Close()
 			return err
@@ -146,6 +147,13 @@ func TestGuardInNetns(t *testing.T) {
 				return fmt.Errorf("exit up: %s:%d from %v, want %v", p.dst, p.port, got, p.want)
 			}
 		}
+		// Stop between guard and router changes with the old shortcut
+		// still present. Probe real kernel lookups before resuming.
+		if err := checkInterruptedUpdate(shared, r, open[3].dst, mark, exit); err != nil {
+			_ = r.Close()
+			_ = g.Close()
+			return err
+		}
 		// The exit is lost (its routing closes with the device).
 		_ = r.Close()
 		if err := check("kill switch", []probe{
@@ -162,7 +170,7 @@ func TestGuardInNetns(t *testing.T) {
 		if err := check("after close", open); err != nil {
 			return err
 		}
-		g, err = OpenGuard(testConfig(table, block, mark, 0xffffffff), false)
+		g, err = shared.OpenGuard(false)
 		if err != nil {
 			return err
 		}
@@ -186,4 +194,44 @@ func netState() string {
 		fmt.Fprintf(&b, "\n$ ip %s (%v)\n%s", strings.Join(args, " "), err, out)
 	}
 	return b.String()
+}
+
+func checkInterruptedUpdate(rs *Rules, r *Router, dst string, mark int, exit netip.Addr) error {
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		return err
+	}
+	if err = LinkUp(lo.Index); err != nil {
+		return err
+	}
+	fault := errors.New("cannot remove suppress rule")
+	request := rs.ops.request
+	rs.ops.request = func(k ruleKey, fd int, typ uint16) error {
+		if k.prio == rs.cfg.PriorityBase+prioSuppress && typ == unix.RTM_DELRULE {
+			return fault
+		}
+		return request(k, fd, typ)
+	}
+	next := tunx.RoutePolicy{TunnelLocal: true}
+	err = r.UpdatePolicy(next)
+	rs.ops.request = request
+	if !errors.Is(err, fault) {
+		return fmt.Errorf("unexpected update result: %w", nonNil(err))
+	}
+	if ok, e := routable(dst, 9, 0); ok || !errors.Is(e, unix.ENETUNREACH) {
+		return fmt.Errorf("local path escaped the guard: %w", nonNil(e))
+	}
+	if ok, e := routable(dst, 9, mark); !ok {
+		return fmt.Errorf("marked socket blocked: %w", e)
+	}
+	if ok, e := routable(netip.IPv6Loopback().String(), 9, 0); !ok {
+		return fmt.Errorf("loopback blocked: %w", e)
+	}
+	if err = rs.UpdatePolicy(next); err != nil {
+		return err
+	}
+	if got := srcOf(dst, 9); got != exit {
+		return errors.New("local path did not enter tunnel")
+	}
+	return r.UpdatePolicy(tunx.RoutePolicy{})
 }

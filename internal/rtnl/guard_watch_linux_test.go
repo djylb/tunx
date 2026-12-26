@@ -50,7 +50,7 @@ func TestGuardWatchInNetns(t *testing.T) {
 		reports := make(chan rep, 8)
 		cGuard := testConfig(table, block, mark, 0xffffffff)
 		cGuard.Report = func(n int, err error) { reports <- rep{n, err} }
-		g, err := OpenGuard(cGuard, true)
+		g, err := NewRules(cGuard).OpenGuard(true)
 		if err != nil {
 			return err
 		}

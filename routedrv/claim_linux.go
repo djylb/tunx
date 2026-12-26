@@ -30,18 +30,18 @@ func policyID(base uint32) (linuxPolicyID, error) {
 	return linuxPolicyID{ns.Ino, base}, err
 }
 
-func claimedLinux(c tunx.RouteConfig) (tunx.RouteConfig, *rtnl.Rules, error) {
+func claimedLinux(c tunx.RouteConfig) (*rtnl.Rules, error) {
 	id, err := policyID(c.PriorityBase)
 	if err != nil {
-		return c, nil, err
+		return nil, err
 	}
 	linuxClaims.Lock()
 	defer linuxClaims.Unlock()
 	if p, ok := linuxClaims.policies[id]; ok {
 		if !sameConfig(p.cfg, c) {
-			return c, nil, errors.New("tunx: routing configuration differs from claim")
+			return nil, errors.New("tunx: routing configuration differs from claim")
 		}
-		return p.cfg, p.rules, nil
+		return p.rules, nil
 	}
-	return c, nil, errors.New("tunx: acquire the matching route policy claim first")
+	return nil, errors.New("tunx: acquire the matching route policy claim first")
 }

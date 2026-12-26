@@ -11,6 +11,7 @@ import (
 	"strconv"
 
 	"github.com/djylb/tunx"
+	"github.com/djylb/tunx/internal/routepolicy"
 )
 
 // Resolve against the original RIB. In particular, a previously pinned /32
@@ -77,7 +78,7 @@ func (p *policy) covers(a netip.Addr) bool {
 func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (map[netip.Prefix]bool, error) {
 	hosts := make(map[netip.Prefix]bool)
 	want := make(map[nativeRoute]bool)
-	for _, peer := range p.transportPeers {
+	for _, peer := range p.live.TransportPeers {
 		a := peer.Addr()
 		dst := netip.PrefixFrom(a, a.BitLen())
 		if a.Is4() != v4 || hosts[dst] || !p.covers(a) {
@@ -125,17 +126,17 @@ func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (
 	return hosts, nil
 }
 
-func (r *nativeRouter) SetTransportPeers(peers []netip.AddrPort) error {
+func (r *nativeRouter) UpdatePolicy(next tunx.RoutePolicy) error {
 	p := r.p
 	p.Lock()
 	defer p.Unlock()
 	if r.closed || p.released {
 		return net.ErrClosed
 	}
-	return p.setTransportPeers(peers)
+	return p.updatePolicy(next)
 }
 
-func setTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
+func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 	p, err := active(c)
 	if err != nil {
 		return err
@@ -145,7 +146,7 @@ func setTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
 	if p.released {
 		return net.ErrClosed
 	}
-	return p.setTransportPeers(peers)
+	return p.updatePolicy(next)
 }
 
 func transportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
@@ -188,39 +189,50 @@ func transportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
 	return transportIndex(row.Link)
 }
 
-func (p *policy) setTransportPeers(peers []netip.AddrPort) error {
-	cfg := p.cfg
-	cfg.TransportPeers = slices.Clone(peers)
-	if err := cfg.Validate(); err != nil {
-		return err
-	}
-	old := p.transportPeers
-	// Keep both sets of physical host routes while the firewall switches.
-	// The old permissions stay usable until the new routes are verified.
-	staged := slices.Concat(old, cfg.TransportPeers)
-	routes := func(list []netip.AddrPort) error {
-		p.transportPeers = list
-		errs := make([]error, 0, len(p.links))
-		for _, id := range sortedLinks(p) {
-			_, err := p.links[id].check()
-			errs = append(errs, err)
-		}
-		return errors.Join(errs...)
-	}
-	permit := func(list []netip.AddrPort) error {
-		if p.guard == nil {
+func (p *policy) updatePolicy(next tunx.RoutePolicy) error {
+	return p.live.Update(next, routepolicy.Ops{
+		Tighten: p.tighten,
+		Routes: func() error {
+			errs := make([]error, 0, len(p.links))
+			for _, id := range sortedLinks(p) {
+				_, err := p.links[id].check()
+				errs = append(errs, err)
+			}
+			return errors.Join(errs...)
+		},
+		Permit: func(peers []netip.AddrPort) error {
+			if g := p.guard; g != nil {
+				return p.ops.replace(&g.firewall, p, peers, g.block || p.live.Pending)
+			}
+			return nil
+		},
+		Finish: p.finish,
+	})
+}
+
+// Native kill switches already deny physical LAN traffic in both modes.
+// Hold one across route replacement even for DNS-only or unguarded plans.
+func (p *policy) tighten() error {
+	if p.guard == nil {
+		if len(p.links) == 0 {
 			return nil
 		}
-		return p.guard.firewall.replace(p, list, p.guard.block)
+		p.guard = &nativeGuard{p: p, temporary: true}
 	}
-	if err := routes(staged); err != nil {
-		return errors.Join(err, routes(old))
+	return p.guard.install(p.guard.block)
+}
+
+func (p *policy) finish() error {
+	g := p.guard
+	if g == nil || g.block {
+		return nil
 	}
-	if err := permit(cfg.TransportPeers); err != nil {
-		return errors.Join(err, permit(old), routes(old))
+	if g.temporary {
+		if err := p.ops.closeGuard(&g.firewall, p); err != nil {
+			return err
+		}
+		p.guard = nil
+		return nil
 	}
-	if err := routes(cfg.TransportPeers); err != nil {
-		return errors.Join(err, routes(staged), permit(old), routes(old))
-	}
-	return nil
+	return p.ops.replace(&g.firewall, p, p.live.TransportPeers, false)
 }

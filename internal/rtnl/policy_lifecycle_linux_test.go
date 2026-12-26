@@ -104,7 +104,7 @@ func TestClaimSweepInNetns(t *testing.T) {
 
 		// A crashed run with this mark: its guard (kill switch on)
 		// is left as it was; so is an unrelated rule outside the band.
-		g, err := OpenGuard(c, true)
+		g, err := NewRules(c).OpenGuard(true)
 		if err != nil {
 			return err
 		}
@@ -143,7 +143,7 @@ func TestClaimSweepInNetns(t *testing.T) {
 			return fmt.Errorf("a rule outside the band was swept (%w)", err)
 		}
 		// A new guard with the kill switch installs on the swept band.
-		g2, err := OpenGuard(testConfig(table, block, 0x10, 0xffffffff), true)
+		g2, err := NewRules(testConfig(table, block, 0x10, 0xffffffff)).OpenGuard(true)
 		if err != nil {
 			return err
 		}
@@ -158,7 +158,7 @@ func TestClaimSweepInNetns(t *testing.T) {
 func TestGuardSetBlockInNetns(t *testing.T) {
 	testkit.InNetns(t, func() error {
 		const table, block, mark = 104, 105, 0x10
-		g, err := OpenGuard(testConfig(table, block, mark, 0xffffffff), true)
+		g, err := NewRules(testConfig(table, block, mark, 0xffffffff)).OpenGuard(true)
 		if err != nil {
 			return err
 		}
@@ -192,7 +192,7 @@ func TestGuardSetBlockInNetns(t *testing.T) {
 // removes them.
 func TestRouterSharedRulesInNetns(t *testing.T) {
 	testkit.InNetns(t, func() error {
-		shared := NewRules()
+		shared := NewRules(testConfig(104, 105, 0x10, 0xffffffff))
 		var routers []*Router
 		defer func() {
 			for _, r := range routers {
@@ -209,7 +209,7 @@ func TestRouterSharedRulesInNetns(t *testing.T) {
 			if err := LinkUp(ifi.Index); err != nil {
 				return err
 			}
-			r, err := OpenRouter(name, testConfig(104, 104+1, 0x10, 0xffffffff), shared)
+			r, err := shared.OpenRouter(name)
 			if err != nil {
 				return err
 			}

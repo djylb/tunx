@@ -381,7 +381,7 @@ func testPeerUpdates(t *testing.T, r tunx.Router, g tunx.Guard) {
 	}
 	nr := r.(*nativeRouter)
 	nr.p.writeJournal = func([]byte) error { nr.p.writeJournal = nr.p.store.write; return io.ErrUnexpectedEOF }
-	if e := r.SetTransportPeers(peers); !errors.Is(e, io.ErrUnexpectedEOF) {
+	if e := r.UpdatePolicy(tunx.RoutePolicy{TransportPeers: peers}); !errors.Is(e, io.ErrUnexpectedEOF) {
 		t.Fatal("peer rollback", e)
 	}
 	verifyPeers(t, g, cfg.TransportPeers)
@@ -397,7 +397,7 @@ func testPeerUpdates(t *testing.T, r tunx.Router, g tunx.Guard) {
 		if on {
 			next = peers
 		}
-		if err = r.SetTransportPeers(next); err != nil {
+		if err = r.UpdatePolicy(tunx.RoutePolicy{TransportPeers: next}); err != nil {
 			t.Fatal(err)
 		}
 		intact, e := g.(*nativeGuard).firewall.intact(r.(*nativeRouter).p)
@@ -586,40 +586,7 @@ func TestNativeWithdrawRemoteBeforeExit(t *testing.T) {
 	root := netip.PrefixFrom(netip.IPv4Unspecified(), 0)
 	uplink := nativeRoute{Link: 1, Dst: root, Gateway: gw}
 	physical := routeTable{uplink: {}, {Link: 1, Dst: lan}: {}, {Link: 1, Dst: other, Gateway: gw}: {}}
-	table := maps.Clone(physical)
-	p := &policy{links: make(map[uint64]*nativeRouter), writeJournal: func([]byte) error { return nil }}
-	p.ops = nativeOps{
-		scopedDefaults: true,
-		read: func(v4 bool, _ uint32) (routeTable, error) {
-			if !v4 {
-				return routeTable{}, nil
-			}
-			return maps.Clone(table), nil
-		},
-		change: func(row nativeRoute, add bool, _ uint32) error {
-			if _, foreign := physical[row]; foreign {
-				t.Fatal("changed physical route", row)
-			}
-			if add {
-				if _, exists := table[row]; exists {
-					return fs.ErrExist
-				}
-				table[row] = observedRoute{marked: true}
-			} else {
-				delete(table, row)
-			}
-			return nil
-		},
-		linkID: func(name string) (uint64, error) {
-			for id, r := range p.links {
-				if r.name == name {
-					return id, nil
-				}
-			}
-			return 0, net.ErrClosed
-		},
-		metric: func(*policy, uint64, bool, bool) error { return nil },
-	}
+	p, table := fakeNativePolicy(t, physical)
 	open := func(link uint64, name string, dst netip.Prefix) *nativeRouter {
 		t.Helper()
 		r := &nativeRouter{p: p, link: link, name: name, done: make(chan struct{})}
@@ -684,5 +651,173 @@ func TestNativeRouteReadFailure(t *testing.T) {
 	}
 	if removed, err := p.remove(row); !errors.Is(err, fault) || removed || !slices.Contains(p.log.Routes, row) {
 		t.Fatal(removed, err)
+	}
+}
+
+func fakeNativePolicy(t *testing.T, physical routeTable) (*policy, routeTable) {
+	t.Helper()
+	table := maps.Clone(physical)
+	p := &policy{links: make(map[uint64]*nativeRouter), writeJournal: func([]byte) error { return nil }}
+	p.ops = nativeOps{
+		scopedDefaults: true,
+		read: func(v4 bool, _ uint32) (routeTable, error) {
+			if !v4 {
+				return routeTable{}, nil
+			}
+			return maps.Clone(table), nil
+		},
+		change: func(row nativeRoute, add bool, _ uint32) error {
+			if _, foreign := physical[row]; foreign {
+				t.Fatal("changed physical route", row)
+			}
+			if add {
+				if _, exists := table[row]; exists {
+					return fs.ErrExist
+				}
+				table[row] = observedRoute{marked: true}
+			} else {
+				delete(table, row)
+			}
+			return nil
+		},
+		linkID: func(name string) (uint64, error) {
+			for id, r := range p.links {
+				if r.name == name {
+					return id, nil
+				}
+			}
+			return 0, net.ErrClosed
+		},
+		metric: func(*policy, uint64, bool, bool) error { return nil },
+	}
+	return p, table
+}
+
+func TestNativeLocalUpdate(t *testing.T) {
+	lan := netip.PrefixFrom(netip.MustParseAddr(privateGateway), 24).Masked()
+	peer := netip.AddrPortFrom(lan.Addr().Next(), 443)
+	fault := errors.New("injected")
+	for _, local := range []bool{true, false} {
+		for _, fail := range []string{"", "close", "read", "change", "open"} {
+			p, table := fakeNativePolicy(t, routeTable{{Link: 1, Dst: lan}: {}})
+			p.cfg = transportConfig()
+			p.cfg.TunnelLocal = !local
+			p.cfg.TransportPeers = []netip.AddrPort{peer}
+			p.live.RoutePolicy = p.cfg.RoutePolicy
+			r := &nativeRouter{p: p, link: 2}
+			p.links[r.link] = r
+			if _, err := r.Set(1, []netip.Prefix{lan}, nil, netip.Addr{}, netip.Addr{}); err != nil {
+				t.Fatal(err)
+			}
+			p.guard = &nativeGuard{p: p}
+			var log []string
+			var blocked, injected bool
+			step := func(name string) error {
+				log = append(log, name)
+				if name == fail && !injected {
+					injected = true
+					return fault
+				}
+				return nil
+			}
+			p.ops.replace = func(_ *firewall, _ *policy, peers []netip.AddrPort, block bool) error {
+				if !slices.Equal(peers, []netip.AddrPort{peer}) {
+					t.Fatal("lost transport exception")
+				}
+				blocked = block
+				if block {
+					return step("close")
+				}
+				return step("open")
+			}
+			read, change := p.ops.read, p.ops.change
+			p.ops.read = func(v4 bool, id uint32) (routeTable, error) {
+				if !blocked {
+					t.Fatal("route read before guard", log)
+				}
+				if err := step("read"); err != nil {
+					return nil, err
+				}
+				return read(v4, id)
+			}
+			p.ops.change = func(row nativeRoute, add bool, id uint32) error {
+				if !blocked || row.Link != r.link || add != local {
+					t.Fatal("unexpected route change", log, row)
+				}
+				if err := step("change"); err != nil {
+					return err
+				}
+				return change(row, add, id)
+			}
+			next := p.cfg.RoutePolicy
+			next.TunnelLocal = local
+			err := r.UpdatePolicy(next)
+			if fail != "" {
+				if !errors.Is(err, fault) || !blocked || !p.live.Pending {
+					t.Fatal(fail, log, err)
+				}
+				if err = p.guard.SetBlock(false); err != nil || !blocked {
+					t.Fatal("guard reopened during pending change", log, err)
+				}
+				err = r.UpdatePolicy(next)
+			}
+			if err != nil || blocked || p.live.Pending || log[0] != "close" || log[len(log)-1] != "open" {
+				t.Fatal(local, fail, log, err)
+			}
+			pinned := nativeRoute{Link: 1, Dst: netip.PrefixFrom(peer.Addr(), peer.Addr().BitLen())}
+			if !table[pinned].marked || slices.ContainsFunc(p.log.Routes, func(row nativeRoute) bool { return row.Link == r.link }) != local {
+				t.Fatal("incorrect final routes", table)
+			}
+			n := len(log)
+			if err = r.UpdatePolicy(next); err != nil || n != len(log) || p.cfg.TunnelLocal == local {
+				t.Fatal("changed claim identity or repeated writes", log, err)
+			}
+		}
+	}
+}
+
+func TestNativeLocalGuardLifetime(t *testing.T) {
+	for _, temporary := range []bool{true, false} {
+		p, _ := fakeNativePolicy(t, routeTable{})
+		r := &nativeRouter{p: p, link: 2}
+		p.links[r.link] = r
+		if !temporary {
+			p.guard = &nativeGuard{p: p, block: true}
+		}
+		var blocked bool
+		p.ops.replace = func(_ *firewall, _ *policy, _ []netip.AddrPort, block bool) error {
+			if !block {
+				t.Fatal("weakened kill switch")
+			}
+			blocked = true
+			return nil
+		}
+		fail := true
+		p.ops.closeGuard = func(*firewall, *policy) error {
+			if !temporary {
+				t.Fatal("removed caller's guard")
+			}
+			blocked = false
+			if fail {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}
+		p.ops.metric = func(*policy, uint64, bool, bool) error {
+			if !blocked {
+				t.Fatal("unguarded route reconciliation")
+			}
+			return nil
+		}
+		next := tunx.RoutePolicy{TunnelLocal: true}
+		if temporary {
+			if err := r.UpdatePolicy(next); !errors.Is(err, io.ErrUnexpectedEOF) || !blocked || !p.live.Pending {
+				t.Fatal("failed guard removal", err)
+			}
+			fail = false
+		}
+		if err := r.UpdatePolicy(next); err != nil || blocked == temporary || (p.guard == nil) != temporary {
+			t.Fatal("guard lifetime", err)
+		}
 	}
 }

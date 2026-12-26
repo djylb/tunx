@@ -6,9 +6,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"slices"
-	"sync"
 
 	"golang.org/x/sys/unix"
 
@@ -21,6 +21,7 @@ const (
 	prioDNSOwn      = 0                           // +0 udp, +1 tcp: marked dport 53 → the main table
 	prioDNS         = 2                           // +0 udp, +1 tcp: dport 53 → the intercept table
 	prioDNSBlock    = 4                           // +0 udp, +1 tcp: dport 53 → the block table
+	prioTransition  = 10                          // block before both main-table shortcuts during an update
 	prioBlockLocal  = 14                          // the main table without its default routes
 	prioBlock       = tunx.RoutePriorityCount - 1 // everything unmarked → the block table
 	dnsPort         = 53
@@ -37,23 +38,29 @@ const (
 // intercept table no longer routes (the exit's device is gone) end there
 // instead of on the host's default routes, and DNS that would leave by
 // the main table is refused the same way. The local network (the main
-// table's specific routes) stays reachable. Rules and routes of it
+// table's specific routes) stays reachable unless TunnelLocal is set. Rules and routes of it
 // removed from outside are installed again on the same
 // rtnetlink watch as the Router's. Close removes all of it.
 type Guard struct {
-	mu    sync.Mutex
-	w     *watch
-	stop  context.CancelFunc
-	ended chan struct{} // the watch's end
-	fd    int
-	rules []ruleKey
-	cfg   tunx.RouteConfig
-	block uint32
+	shared *Rules
+	w      *watch
+	stop   context.CancelFunc
+	ended  chan struct{} // the watch's end
+	fd     int
+	rules  []ruleKey
+	cfg    tunx.RouteConfig
+	block  uint32
 }
 
 // OpenGuard installs DNS capture and optionally the kill switch under the
 // current claim. It reports subsequent repairs through c.Report.
-func OpenGuard(c tunx.RouteConfig, block bool) (*Guard, error) {
+func (rs *Rules) OpenGuard(block bool) (*Guard, error) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if rs.guard != nil {
+		return nil, fs.ErrExist
+	}
+	c := rs.cfg
 	fd, err := socket()
 	if err != nil {
 		return nil, err
@@ -63,16 +70,16 @@ func OpenGuard(c tunx.RouteConfig, block bool) (*Guard, error) {
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	g := &Guard{fd: fd, w: w, cfg: c}
+	g := &Guard{shared: rs, fd: fd, w: w, cfg: c}
 	for _, r := range dnsRules(c) {
 		if err := r.request(fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
-			return nil, errors.Join(err, g.Close())
+			return nil, errors.Join(err, g.closeLocked())
 		}
 		g.rules = append(g.rules, r)
 	}
 	if block {
-		if err := g.SetBlock(true); err != nil {
-			return nil, errors.Join(err, g.Close())
+		if err := g.setBlockLocked(true); err != nil {
+			return nil, errors.Join(err, g.closeLocked())
 		}
 	}
 	ctx, stop := context.WithCancel(context.Background())
@@ -81,6 +88,7 @@ func OpenGuard(c tunx.RouteConfig, block bool) (*Guard, error) {
 		defer close(g.ended)
 		w.run(ctx, guardKept{g, c.Report})
 	}()
+	rs.guard = g
 	return g, nil
 }
 
@@ -117,8 +125,12 @@ var defaultRoutes = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0),
 // capture. A failed add removes what it added and leaves the guard
 // as it was.
 func (g *Guard) SetBlock(on bool) error {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.shared.mu.Lock()
+	defer g.shared.mu.Unlock()
+	return g.setBlockLocked(on)
+}
+
+func (g *Guard) setBlockLocked(on bool) error {
 	if g.fd <= 0 {
 		return errors.New("tunx: exit guard closed")
 	}
@@ -145,7 +157,9 @@ func (g *Guard) SetBlock(on bool) error {
 		}
 		routes = append(routes, d)
 	}
-	for _, r := range blockRules(g.cfg) {
+	cfg := g.cfg
+	cfg.TunnelLocal = g.shared.live.Pending || g.shared.live.TunnelLocal
+	for _, r := range blockRules(cfg) {
 		if err := r.request(g.fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
 			undo()
 			return err
@@ -188,19 +202,26 @@ func removed(err error) error {
 
 // Close removes the rules and the kill switch's routes.
 func (g *Guard) Close() error {
-	// The watch ends first: its check takes g.mu, and the removals
+	// The watch ends first: its check takes g.shared.mu, and the removals
 	// below are the guard's own.
 	if g.stop != nil {
 		g.stop()
 		<-g.ended
 	}
-	watchErr := g.w.close()
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.shared.mu.Lock()
+	defer g.shared.mu.Unlock()
+	return g.closeLocked()
+}
+
+func (g *Guard) closeLocked() error {
 	if g.fd <= 0 {
 		return nil
 	}
-	errs := []error{watchErr, g.removeBlockLocked()}
+	errs := []error{g.w.close(), g.removeBlockLocked()}
+	if g.shared.guard == g {
+		g.shared.guard = nil
+		errs = append(errs, g.shared.detach(g.fd))
+	}
 	for _, r := range g.rules {
 		errs = append(errs, removed(r.request(g.fd, unix.RTM_DELRULE)))
 	}
@@ -214,8 +235,8 @@ func (g *Guard) Close() error {
 // (an add of a present one is refused by the kernel and kept): the
 // count installed again and the failures.
 func (g *Guard) check() (int, error) {
-	g.mu.Lock()
-	defer g.mu.Unlock()
+	g.shared.mu.Lock()
+	defer g.shared.mu.Unlock()
 	if g.fd <= 0 {
 		return 0, nil
 	}
@@ -234,6 +255,11 @@ func (g *Guard) check() (int, error) {
 			note(unreachableReq(g.fd, unix.RTM_NEWROUTE, g.block, d))
 		}
 	}
+	if g.shared.live.Pending {
+		for _, fam := range []uint8{unix.AF_INET, unix.AF_INET6} {
+			note(transitionRule(g.cfg, fam).request(g.fd, unix.RTM_NEWRULE))
+		}
+	}
 	for _, r := range g.rules {
 		note(r.request(g.fd, unix.RTM_NEWRULE))
 	}
@@ -249,8 +275,8 @@ func (k guardKept) changed(typ uint16, b []byte) bool {
 	if typ == unix.RTM_NEWROUTE {
 		return false
 	}
-	k.g.mu.Lock() // SetBlock changes block and rules
-	defer k.g.mu.Unlock()
+	k.g.shared.mu.Lock() // SetBlock changes block and rules
+	defer k.g.shared.mu.Unlock()
 	if typ == unix.RTM_DELROUTE {
 		e, ok := parseRoute(b)
 		return ok && k.g.block != 0 && e.table == k.g.block
@@ -258,6 +284,9 @@ func (k guardKept) changed(typ uint16, b []byte) bool {
 	p, ok := rulePrio(b)
 	if !ok {
 		return false
+	}
+	if k.g.shared.live.Pending && p == k.g.cfg.PriorityBase+prioTransition {
+		return true
 	}
 	for _, r := range k.g.rules {
 		if r.prio == p {
@@ -282,6 +311,9 @@ func (r ruleKey) request(fd int, typ uint16) error {
 	}
 	h := make([]byte, sizeofRuleHdr)
 	h[0], h[7] = r.fam, unix.FR_ACT_TO_TBL
+	if r.unreachable {
+		h[7] = unix.FR_ACT_UNREACHABLE
+	}
 	attrs := attrU32(nil, unix.FRA_PRIORITY, r.prio)
 	attrs = attrU32(attrs, unix.FRA_TABLE, r.table)
 	attrs = attr(attrs, unix.FRA_PROTOCOL, []byte{unix.RTPROT_STATIC})

@@ -52,14 +52,14 @@ func TestTransportInterfaceDefaultRoute(t *testing.T) {
 	}
 }
 
-func TestSetTransportPeersNeedsClaim(t *testing.T) {
+func TestUpdatePolicyNeedsClaim(t *testing.T) {
 	peers := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.9:443")}
-	if err := SetTransportPeers(transportConfig(), peers); err == nil {
+	if err := UpdatePolicy(transportConfig(), tunx.RoutePolicy{TransportPeers: peers}); err == nil {
 		t.Fatal("peers set without a claim")
 	}
 	bad := transportConfig()
 	bad.Table = 0
-	if err := SetTransportPeers(bad, peers); err == nil {
+	if err := UpdatePolicy(bad, tunx.RoutePolicy{TransportPeers: peers}); err == nil {
 		t.Fatal("peers set with an invalid config")
 	}
 }

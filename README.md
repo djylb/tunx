@@ -232,9 +232,9 @@ Open a router by the name of a tunnel you control. `Set` installs a versioned IP
 | Crash recovery | Abstract Unix socket claim and a sweep of both reserved tables | Locked journal under `/var/run`, native route markers and the reserved PF anchor | Global named claim, machine registry journal and recovery of persistent WFP filters by provider and sublayer |
 | Managed dummy links | Available | Unavailable | Unavailable |
 
-On Linux, routers under one claim share the policy rules. The claim coordinates cooperating processes in the network namespace. Recovery compares the complete rule selectors before deletion and reports ambiguous priorities.
+On Linux, routers under one claim share the policy rules and a single guard. The claim coordinates cooperating processes in the network namespace. Recovery compares the complete rule selectors before deletion and reports ambiguous priorities.
 
-On Linux, `OwnerTables` reserves further tables for independently owned route sets on shared tunnels. `routedrv.TableRouter` opens a router in one of them. Owner tables are looked up after the host's specific routes and before `Table`, so their prefixes take precedence over the policy table. Each one reads back, repairs and withdraws only its own routes, and `Close` may be repeated. Recovery sweeps every reserved owner table.
+On Linux, `OwnerTables` reserves further tables for independently owned route sets on shared tunnels. `routedrv.TableRouter` opens a router in one of them. Owner tables precede `Table`. Specific host routes take priority over both unless `TunnelLocal` is enabled. Each one reads back, repairs and withdraws only its own routes, and `Close` may be repeated. Recovery sweeps every reserved owner table.
 
 On macOS and Windows, reserve the policy IDs host-wide. Open one guard per claim. The driver records each route's destination, interface, gateway and native marker before installation. It builds CIDRs around throw ranges and local routes, and leaves the physical default available to bound sockets. With `TunnelLocal`, the router can override specific host networks. A conflicting foreign host route that cannot be overridden exclusively produces an error. Windows uses interface metric 1 while that family has an active plan and restores the previous automatic or manual setting on removal after checking the interface GUID. Route and interface metrics apply to the whole host routing compartment.
 
@@ -246,7 +246,7 @@ On macOS and Windows, run `Router.Watch` for the lifetime of the active routing 
 
 Every transport socket needs `BindSocket`, including TCP connections, connected UDP, unconnected packet sockets and sockets opened after reconnecting. Install the control hook on both `net.Dialer` and `net.ListenConfig` before creating sockets. For sockets created directly, use their raw connection before connecting or sending. Supply the physical interface index on macOS and Windows. Linux uses the configured mark.
 
-A via prefix covering a transport peer automatically gets an IPv4 /32 or IPv6 /128 exception. macOS and Windows pin the endpoint to the original interface and next hop. Linux installs a host throw route that resumes lookup through the original gateway and follows gateway changes. Call `router.SetTransportPeers(peers)` when endpoints change. The update installs the new paths before switching guard permissions and withdrawing old paths. A failed update reapplies the previous set and returns any rollback error with the original error. Keep using the original configuration to open further devices under the claim.
+A via prefix covering a transport peer automatically gets an IPv4 /32 or IPv6 /128 exception. macOS and Windows pin the endpoint to the original interface and next hop. Linux installs a host throw route that resumes lookup through the original gateway and follows gateway changes.
 
 ```go
 cfg := tunx.RouteConfig{
@@ -262,6 +262,26 @@ listener := net.ListenConfig{Control: control}
 ```
 
 The complete claim, guard, router and dialer lifetime is shown in the [router example](routedrv/example_test.go).
+
+### Updating a running claim
+
+Call `router.UpdatePolicy(next)` on any router or `routedrv.UpdatePolicy(cfg, next)` even before opening a router. Both replace the complete `tunx.RoutePolicy` for all current and future routers and the guard. Keep the original `cfg` for claim lookups and track the latest policy separately. A nil peer list clears all endpoints.
+
+```go
+next := cfg.RoutePolicy
+next.TunnelLocal = true
+if err := routedrv.UpdatePolicy(cfg, next); err != nil {
+    return err
+}
+```
+
+With `TunnelLocal` enabled, tunnel routes take precedence over specific host networks. Disabling it restores local route precedence. Linux also removes or restores the kill switch's local exception. The macOS and Windows kill switches continue to block physical LAN access in either mode. A native host route that cannot be overridden causes an error.
+
+A local routing change temporarily blocks other physical egress, even with only DNS protection or no guard. Allow for an interruption of unrelated connections. Loopback and the tunnel's own transport remain available. Linux exempts marked sockets. On macOS and Windows, register the transport endpoints and bind the sockets before changing the policy. The driver restores the requested guard mode after checking both families on every router. If endpoints change, it stages both sets of paths before switching permissions and withdrawing old paths.
+
+Invalid settings fail before any changes. A failed peer change attempts to restore the previous peers and returns any rollback errors. If a local routing change is interrupted, keep the claim open and repeat the same update. The error reports whether the strict guard is in place or protection could not be confirmed. A successful repeat of an already applied policy does nothing.
+
+Linux changes IPv4 and IPv6 rules separately. Both families must be protected before routes change, and both route plans must pass verification before either family can reopen. If releasing the guard fails, one family may already have started using the verified policy. The driver reports a possible partial release and attempts to block both families again.
 
 ## Tests
 
