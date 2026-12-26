@@ -68,13 +68,14 @@ func TestWindowsEmbeddedWintun(t *testing.T) {
 	}
 }
 
-func hasAddr(luid uint64, a netip.Addr) bool {
-	var t *windows.MibUnicastIpAddressTable
-	if windows.GetUnicastIpAddressTable(windows.AF_UNSPEC, &t) != nil {
-		return false
+func hasAddr(t *testing.T, luid uint64, a netip.Addr) bool {
+	t.Helper()
+	var table *windows.MibUnicastIpAddressTable
+	if err := windows.GetUnicastIpAddressTable(windows.AF_UNSPEC, &table); err != nil {
+		t.Fatal(err)
 	}
-	defer windows.FreeMibTable(unsafe.Pointer(t))
-	for _, r := range unsafe.Slice(&t.Table[0], t.NumEntries) {
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+	for _, r := range unsafe.Slice(&table.Table[0], table.NumEntries) {
 		if r.InterfaceLuid == luid && sockaddrAddr(unsafe.Pointer(&r.Address)) == a {
 			return true
 		}
@@ -82,13 +83,14 @@ func hasAddr(luid uint64, a netip.Addr) bool {
 	return false
 }
 
-func hasRoute(luid uint64, p netip.Prefix) bool {
-	var t *windows.MibIpForwardTable2
-	if windows.GetIpForwardTable2(windows.AF_UNSPEC, &t) != nil {
-		return false
+func hasRoute(t *testing.T, luid uint64, p netip.Prefix) bool {
+	t.Helper()
+	var table *windows.MibIpForwardTable2
+	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &table); err != nil {
+		t.Fatal(err)
 	}
-	defer windows.FreeMibTable(unsafe.Pointer(t))
-	for _, r := range unsafe.Slice(&t.Table[0], t.NumEntries) {
+	defer windows.FreeMibTable(unsafe.Pointer(table))
+	for _, r := range unsafe.Slice(&table.Table[0], table.NumEntries) {
 		if r.InterfaceLuid == luid && int(r.DestinationPrefix.PrefixLength) == p.Bits() &&
 			sockaddrAddr(unsafe.Pointer(&r.DestinationPrefix.Prefix)) == p.Addr() {
 			return true
@@ -131,11 +133,11 @@ func TestWindowsWintunElevated(t *testing.T) {
 		t.Errorf("MTU %d", ifi.MTU)
 	}
 	a4, a6, r4, r6, cf := configureDualStack(t, pd, x, nil)
-	if !hasAddr(x.plat.luid, a4.Addr()) || !hasAddr(x.plat.luid, a6.Addr()) {
+	if !hasAddr(t, x.plat.luid, a4.Addr()) || !hasAddr(t, x.plat.luid, a6.Addr()) {
 		t.Fatal("addresses missing")
 	}
 	for _, p := range []netip.Prefix{r4, r6, a4.Masked(), a6.Masked()} {
-		if !hasRoute(x.plat.luid, p) {
+		if !hasRoute(t, x.plat.luid, p) {
 			t.Fatalf("no route %v on %s", p, x.name)
 		}
 	}
@@ -145,7 +147,7 @@ func TestWindowsWintunElevated(t *testing.T) {
 	if _, err := cf.Configure(2, []netip.Prefix{a4}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if hasAddr(x.plat.luid, a6.Addr()) || hasRoute(x.plat.luid, r4) || hasRoute(x.plat.luid, r6) {
+	if hasAddr(t, x.plat.luid, a6.Addr()) || hasRoute(t, x.plat.luid, r4) || hasRoute(t, x.plat.luid, r6) {
 		t.Fatal("removed address or routes still present")
 	}
 }
@@ -162,6 +164,20 @@ func TestFwdHints(t *testing.T) {
 		}
 		if !c.new && (!strings.Contains(v4, "IPEnableRouter") || !strings.Contains(v6, "netsh")) {
 			t.Errorf("%d.%d: %q %q", c.major, c.minor, v4, v6)
+		}
+	}
+}
+
+func TestRouteTableReadFailure(t *testing.T) {
+	read := func(uint16, **windows.MibIpForwardTable2) error { return windows.ERROR_BUSY }
+	change := func(uint64, netip.Prefix, netip.Addr, uint32, bool) error {
+		t.Fatal("installed route after failed lookup")
+		return nil
+	}
+	o := winOps{readRoutes: read, changeRoute: change}
+	for _, a := range []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
+		if err := o.AddRoute(tunx.Route{Dst: netip.PrefixFrom(a, 0)}); !errors.Is(err, windows.ERROR_BUSY) {
+			t.Fatal(err)
 		}
 	}
 }

@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strconv"
 	"syscall"
 
@@ -325,40 +324,6 @@ func watchRoutes(ctx context.Context, r *nativeRouter, report func(tunx.RouteChe
 				return
 			}
 			report(check, e)
-		}
-	}
-}
-
-// Give sockets bound to the original uplink an explicit scoped default while
-// any router captures that family. A scoped default supplied by the host
-// takes precedence and remains outside our ownership.
-func scopeDefaults(p *policy, v4 bool, before routeTable, want map[nativeRoute]bool) {
-	used := false
-	for _, r := range p.links {
-		for _, prefix := range r.plan.via {
-			if prefix.Addr().Is4() == v4 {
-				used = true
-				break
-			}
-		}
-	}
-	if !used {
-		return
-	}
-	for row := range before {
-		if row.Scoped || row.Dst.Bits() != 0 || p.links[row.Link] != nil {
-			continue
-		}
-		row.Scoped = true
-		foreign := false
-		for scoped, observed := range before {
-			if scoped.Scoped && scoped.Link == row.Link && scoped.Dst == row.Dst && (!observed.marked || !slices.Contains(p.log.Routes, scoped)) {
-				foreign = true
-				break
-			}
-		}
-		if !foreign {
-			want[row] = true
 		}
 	}
 }

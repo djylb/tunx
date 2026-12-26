@@ -120,7 +120,16 @@ func (dr *Driver) create(c tunx.TunConfig) (tun.Device, error) {
 	if err := loadWintun(); err != nil {
 		return nil, err
 	}
-	name := numbered(c.Name, func(n string) bool { _, err := net.InterfaceByName(n); return err == nil })
+	name := c.Name
+	if strings.Contains(name, "%d") {
+		interfaces, err := net.Interfaces()
+		if err != nil {
+			return nil, err
+		}
+		name = numbered(name, func(n string) bool {
+			return slices.ContainsFunc(interfaces, func(i net.Interface) bool { return i.Name == n })
+		})
+	}
 	d1, d2, d3, d4 := stableGUID(dr.GUIDNamespace, name)
 	return tun.CreateTUNWithRequestedGUID(name, &windows.GUID{Data1: d1, Data2: d2, Data3: d3, Data4: d4}, c.MTU)
 }
@@ -292,7 +301,11 @@ func (p *platform) init(x *dev, c tunx.TunConfig) error {
 		row.DadTransmits, row.RouterDiscoveryBehavior = 0, 0 // RouterDiscoveryDisabled
 		row.ForwardingEnabled = 0
 		if c.Forward {
-			if on, _ := hostForwards(row.Family); on {
+			on, err := hostForwards(row.Family)
+			if err != nil {
+				return err
+			}
+			if on {
 				row.ForwardingEnabled = 1
 			}
 		}
@@ -328,21 +341,11 @@ func writeMTU(row *windows.MibIpInterfaceRow, mtu int) error {
 }
 
 func (p *platform) setMTU(mtu int) error {
-	return p.ipInterfaces(func(row *windows.MibIpInterfaceRow) error { return writeMTU(row, mtu) })
+	return setFamilyMTU(p.ipInterfaces, writeMTU, mtu)
 }
 
 func (x *dev) MTU() int {
-	var mtu uint32
-	if err := x.plat.ipInterfaces(func(row *windows.MibIpInterfaceRow) error {
-		if mtu != 0 && row.NlMtu != mtu {
-			return errors.New("tunx: MTUs of the adapter's address families differ")
-		}
-		mtu = row.NlMtu
-		return nil
-	}); err != nil {
-		return 0
-	}
-	return int(mtu)
+	return familyMTU(x.plat.ipInterfaces, func(row *windows.MibIpInterfaceRow) uint32 { return row.NlMtu })
 }
 
 // close: Windows removes the adapter's addresses and routes with it.
@@ -358,7 +361,7 @@ func (x *dev) Switch(version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
 			return tunx.Applied{}, err
 		}
 	}
-	return x.plat.plan.Switch(winOps{luid: x.plat.luid}, &x.plat, version, plans...)
+	return x.plat.plan.Switch(x.plat.ops(), &x.plat, version, plans...)
 }
 
 // Configure sets exactly addrs and routes on this adapter (and only on
@@ -367,11 +370,19 @@ func (x *dev) Configure(version uint64, addrs []netip.Prefix, routes []tunx.Rout
 	if err := ifplan.CheckNoPreferredSource(routes); err != nil {
 		return tunx.Applied{}, err
 	}
-	return x.plat.plan.Set(winOps{luid: x.plat.luid}, version, addrs, routes)
+	return x.plat.plan.Set(x.plat.ops(), version, addrs, routes)
 }
 
 // winOps are the ifplan operations on one adapter (by LUID).
-type winOps struct{ luid uint64 }
+type winOps struct {
+	luid        uint64
+	readRoutes  func(uint16, **windows.MibIpForwardTable2) error
+	changeRoute func(uint64, netip.Prefix, netip.Addr, uint32, bool) error
+}
+
+func (p *platform) ops() winOps {
+	return winOps{luid: p.luid, readRoutes: windows.GetIpForwardTable2, changeRoute: winip.ChangeRoute}
+}
 
 func (o winOps) Inspect() (ifplan.Observed, error) {
 	var addrs *windows.MibUnicastIpAddressTable
@@ -380,7 +391,7 @@ func (o winOps) Inspect() (ifplan.Observed, error) {
 	}
 	defer windows.FreeMibTable(winip.Pointer(addrs))
 	var routes *windows.MibIpForwardTable2
-	if err := windows.GetIpForwardTable2(windows.AF_UNSPEC, &routes); err != nil {
+	if err := o.readRoutes(windows.AF_UNSPEC, &routes); err != nil {
 		return ifplan.Observed{}, err
 	}
 	defer windows.FreeMibTable(winip.Pointer(routes))
@@ -441,30 +452,31 @@ func (o winOps) DelAddr(a netip.Prefix) error {
 // AddRoute adds r on this adapter only if no other interface routes the
 // same prefix (never shadow or replace another route).
 func (o winOps) AddRoute(route tunx.Route) error {
-	r := route.Dst
-
-	if idx := o.routedElsewhere(r.Masked()); idx != 0 {
+	r := route.Dst.Masked()
+	idx, err := o.routedElsewhere(r)
+	if err != nil {
+		return err
+	}
+	if idx != 0 {
 		return errors.New("tunx: already routed via interface " + strconv.Itoa(int(idx)))
 	}
-	return winip.ChangeRoute(o.luid, r.Masked(), netip.Addr{}, 0, true)
+	return o.changeRoute(o.luid, r, netip.Addr{}, 0, true)
 }
 
 func (o winOps) DelRoute(route tunx.Route) error {
-	r := route.Dst
-
-	return winip.ChangeRoute(o.luid, r.Masked(), netip.Addr{}, 0, false)
+	return o.changeRoute(o.luid, route.Dst.Masked(), netip.Addr{}, 0, false)
 }
 
 // routedElsewhere is the index of another interface with a route of
 // exactly r (0: none).
-func (o winOps) routedElsewhere(r netip.Prefix) uint32 {
+func (o winOps) routedElsewhere(r netip.Prefix) (uint32, error) {
 	fam := uint16(windows.AF_INET)
 	if r.Addr().Unmap().Is6() {
 		fam = windows.AF_INET6
 	}
 	var t *windows.MibIpForwardTable2
-	if windows.GetIpForwardTable2(fam, &t) != nil {
-		return 0
+	if err := o.readRoutes(fam, &t); err != nil {
+		return 0, err
 	}
 	defer windows.FreeMibTable(winip.Pointer(t))
 	for _, row := range t.Rows() {
@@ -472,10 +484,10 @@ func (o winOps) routedElsewhere(r netip.Prefix) uint32 {
 			continue
 		}
 		if sockaddrAddr(winip.Pointer(&row.DestinationPrefix.Prefix)) == r.Addr().Unmap() {
-			return row.InterfaceIndex
+			return row.InterfaceIndex, nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // sockaddrAddr reads the address of a SOCKADDR_INET.

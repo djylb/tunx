@@ -112,7 +112,7 @@ func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (
 		if err := p.add(row); err != nil {
 			return nil, err
 		}
-		after, err := readTable(v4, p.cfg.Table)
+		after, err := p.ops.read(v4, p.cfg.Table)
 		if err != nil {
 			return nil, err
 		}
@@ -150,8 +150,10 @@ func setTransportPeers(c tunx.RouteConfig, peers []netip.AddrPort) error {
 
 func transportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
 	p, activeErr := active(c)
-	if activeErr != nil {
+	if errors.Is(activeErr, errUnclaimed) {
 		p = &policy{cfg: c}
+	} else if activeErr != nil {
+		return 0, activeErr
 	}
 	p.Lock()
 	defer p.Unlock()

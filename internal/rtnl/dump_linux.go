@@ -59,6 +59,9 @@ func walkDump(fd int, get, want uint16, fam uint8, seq uint32, visit func([]byte
 			interrupted = interrupted || nm.Header.Flags&unix.NLM_F_DUMP_INTR != 0
 			switch nm.Header.Type {
 			case unix.NLMSG_DONE:
+				if len(nm.Data) > 0 && len(nm.Data) < 4 {
+					return unix.EBADMSG
+				}
 				if interrupted {
 					return unix.EINTR
 				}
@@ -71,16 +74,18 @@ func walkDump(fd int, get, want uint16, fam uint8, seq uint32, visit func([]byte
 			case unix.NLMSG_OVERRUN:
 				return unix.ENOBUFS
 			case unix.NLMSG_ERROR:
-				if len(nm.Data) >= 4 {
-					if code := int32(ne.Uint32(nm.Data[0:4])); code != 0 {
-						return unix.Errno(-code)
-					}
+				if len(nm.Data) < 4 {
+					return unix.EBADMSG
 				}
-				return nil
+				if code := int32(ne.Uint32(nm.Data)); code != 0 {
+					return unix.Errno(-code)
+				}
+				// A successful ACK does not complete a multipart dump.
 			case want:
-				if len(nm.Data) >= dumpBodyLen(get) {
-					visit(nm.Data)
+				if len(nm.Data) < dumpBodyLen(get) {
+					return unix.EBADMSG
 				}
+				visit(nm.Data)
 			}
 		}
 	}

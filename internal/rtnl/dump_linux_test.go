@@ -87,3 +87,16 @@ func TestDumpRequestLayout(t *testing.T) {
 		}
 	}
 }
+
+func TestIncompleteRoute(t *testing.T) {
+	header := msgBytes(&unix.RtMsg{Family: unix.AF_INET, Type: unix.RTN_UNICAST})
+	for _, body := range [][]byte{
+		attr(append([]byte(nil), header...), unix.RTA_GATEWAY, []byte{1}),
+		append(append([]byte(nil), header...), 1),
+		msgBytes(&unix.RtMsg{Family: unix.AF_INET, Dst_len: 24}),
+	} {
+		if _, ok := parseRoute(body); ok {
+			t.Fatal("incomplete route accepted")
+		}
+	}
+}

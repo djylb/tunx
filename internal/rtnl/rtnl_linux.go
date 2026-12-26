@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"encoding/binary"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"net/netip"
@@ -76,25 +77,30 @@ func readValue(path string) (string, error) {
 }
 
 // IsBridge reports whether interface name is a Linux bridge.
-func IsBridge(name string) bool {
+func IsBridge(name string) (bool, error) {
 	if !sysctlComponent(name) {
-		return false
+		return false, fs.ErrInvalid
 	}
 	_, err := os.Stat("/sys/class/net/" + name + "/bridge")
-	return err == nil
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
-// Master is the name of the bridge (or bond) interface name is enslaved
-// to; "" when none.
-func Master(name string) string {
+// Master returns the bridge or bond owning name, or "" when none.
+func Master(name string) (string, error) {
 	if !sysctlComponent(name) {
-		return ""
+		return "", fs.ErrInvalid
 	}
 	p, err := os.Readlink("/sys/class/net/" + name + "/master")
-	if err != nil {
-		return ""
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
 	}
-	return p[strings.LastIndexByte(p, '/')+1:]
+	if err != nil {
+		return "", err
+	}
+	return p[strings.LastIndexByte(p, '/')+1:], nil
 }
 
 // Wireless reports a wireless interface.
@@ -112,20 +118,24 @@ func Wireless(name string) bool {
 
 // DefaultRouteIf is the interface of the IPv4 default route of the main
 // table ("" when there is none).
-func DefaultRouteIf() string {
+func DefaultRouteIf() (string, error) {
 	f, err := os.Open("/proc/net/route")
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer func() { _ = f.Close() }()
-	sc := bufio.NewScanner(f)
+	return defaultRouteIf(f)
+}
+
+func defaultRouteIf(r io.Reader) (string, error) {
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
-		fs := strings.Fields(sc.Text())
-		if len(fs) >= 8 && fs[1] == "00000000" && fs[7] == "00000000" {
-			return fs[0]
+		fields := strings.Fields(sc.Text())
+		if len(fields) >= 8 && fields[1] == "00000000" && fields[7] == "00000000" {
+			return fields[0], nil
 		}
 	}
-	return ""
+	return "", sc.Err()
 }
 
 // LinkUp brings interface index up.

@@ -160,10 +160,13 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 	}
 	for _, r := range t.Rows() {
 		dst := netip.PrefixFrom(winip.Addr(r.DestinationPrefix.Prefix), int(r.DestinationPrefix.PrefixLength))
-		if !dst.IsValid() {
-			continue
+		if !dst.IsValid() || dst.Addr().Is4() != v4 {
+			return nil, errors.New("tunx: invalid route destination")
 		}
 		gw := winip.Addr(r.NextHop)
+		if !gw.IsValid() {
+			return nil, errors.New("tunx: invalid route next hop")
+		}
 		if gw.IsUnspecified() {
 			gw = netip.Addr{}
 		}
@@ -330,8 +333,6 @@ func watchRoutes(ctx context.Context, r *nativeRouter, report func(tunx.RouteChe
 		}
 	}
 }
-
-func scopeDefaults(*policy, bool, routeTable, map[nativeRoute]bool) {}
 
 func pathMetric(row nativeRoute, obs observedRoute) (uint64, error) {
 	link, err := metricRow(row.Link, row.Dst.Addr().Is4())

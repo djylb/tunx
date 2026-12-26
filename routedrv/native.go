@@ -11,7 +11,7 @@ import (
 	"maps"
 	"net"
 	"net/netip"
-
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -51,8 +51,17 @@ type journal struct {
 	Anchor   bool            `json:"anchor"`
 }
 
+type nativeOps struct {
+	read           func(bool, uint32) (routeTable, error)
+	change         func(nativeRoute, bool, uint32) error
+	linkID         func(string) (uint64, error)
+	metric         func(*policy, uint64, bool, bool) error
+	scopedDefaults bool
+}
+
 type policy struct {
 	sync.Mutex
+	ops            nativeOps
 	cfg            tunx.RouteConfig
 	writeJournal   func([]byte) error
 	store          policyStore
@@ -87,6 +96,10 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
 	p := &policy{cfg: c, transportPeers: c.TransportPeers, store: store, writeJournal: store.write, links: make(map[uint64]*nativeRouter)}
+	p.ops = nativeOps{
+		read: readTable, change: changeRoute, linkID: interfaceID,
+		metric: (*policy).setMetric, scopedDefaults: runtime.GOOS == "darwin",
+	}
 	swept, err := p.recover()
 	if err != nil {
 		return nil, swept, errors.Join(err, store.close())
@@ -180,11 +193,16 @@ func (p *policy) sweep() (Swept, error) {
 	return swept, p.save()
 }
 
+var errUnclaimed = errors.New("tunx: acquire the route policy claim first")
+
 func active(c tunx.RouteConfig) (*policy, error) {
 	claims.Lock()
 	defer claims.Unlock()
 	p := claims.active[c.PriorityBase]
-	if p == nil || !sameConfig(p.cfg, c) {
+	if p == nil {
+		return nil, errUnclaimed
+	}
+	if !sameConfig(p.cfg, c) {
 		return nil, errors.New("tunx: acquire the matching route policy claim first")
 	}
 	return p, nil
@@ -205,7 +223,7 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 		if p.released {
 			return nil, net.ErrClosed
 		}
-		link, err := interfaceID(name)
+		link, err := p.ops.linkID(name)
 		if err != nil {
 			return nil, err
 		}
@@ -281,7 +299,7 @@ func (r *nativeRouter) check() (tunx.RouteCheck, error) {
 
 func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 	p := r.p
-	before, err := readTable(v4, p.cfg.Table)
+	before, err := p.ops.read(v4, p.cfg.Table)
 	if err != nil {
 		return err
 	}
@@ -307,7 +325,7 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 	dst = slices.DeleteFunc(dst, func(d netip.Prefix) bool { return hosts[d] })
 	c.Local = append(c.Local, overlap...)
 	if len(dst) != 0 {
-		id, e := interfaceID(r.name)
+		id, e := p.ops.linkID(r.name)
 		if e != nil {
 			return e
 		}
@@ -315,7 +333,7 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			return net.ErrClosed
 		}
 	}
-	if err = p.setMetric(r.link, v4, len(dst) != 0); err != nil {
+	if err = p.ops.metric(p, r.link, v4, len(dst) != 0); err != nil {
 		return err
 	}
 	gw := r.plan.gw6
@@ -326,7 +344,9 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 	for _, d := range dst {
 		want[nativeRoute{Link: r.link, Dst: d, Gateway: gw}] = true
 	}
-	scopeDefaults(p, v4, before, want)
+	if p.ops.scopedDefaults {
+		scopeDefaults(p, v4, before, want)
+	}
 	var errs []error
 	for _, row := range slices.Clone(p.log.Routes) {
 		if (row.Link == r.link || row.Scoped) && row.Dst.Addr().Is4() == v4 && !want[row] {
@@ -358,7 +378,7 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 		}
 		added = append(added, row)
 	}
-	after, err := readTable(v4, p.cfg.Table)
+	after, err := p.ops.read(v4, p.cfg.Table)
 	if err != nil {
 		return errors.Join(errors.Join(errs...), err)
 	}
@@ -377,6 +397,40 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// Give sockets bound to the original uplink an explicit scoped default while
+// any router captures that family. A scoped default supplied by the host
+// takes precedence and remains outside our ownership.
+func scopeDefaults(p *policy, v4 bool, before routeTable, want map[nativeRoute]bool) {
+	used := false
+	for _, r := range p.links {
+		for _, prefix := range r.plan.via {
+			if prefix.Addr().Is4() == v4 {
+				used = true
+				break
+			}
+		}
+	}
+	if !used {
+		return
+	}
+	for row := range before {
+		if row.Scoped || row.Dst.Bits() != 0 || p.links[row.Link] != nil {
+			continue
+		}
+		row.Scoped = true
+		foreign := false
+		for scoped, observed := range before {
+			if scoped.Scoped && scoped.Link == row.Link && scoped.Dst == row.Dst && (!observed.marked || !slices.Contains(p.log.Routes, scoped)) {
+				foreign = true
+				break
+			}
+		}
+		if !foreign {
+			want[row] = true
+		}
+	}
 }
 
 // IP Helper permits distinct next hops with an otherwise identical route
@@ -403,7 +457,7 @@ func (p *policy) add(row nativeRoute) error {
 			return err
 		}
 	}
-	err := changeRoute(row, true, p.cfg.Table)
+	err := p.ops.change(row, true, p.cfg.Table)
 	if errors.Is(err, fs.ErrExist) {
 		return errors.Join(err, p.forget(row))
 	}
@@ -423,17 +477,17 @@ func (p *policy) forget(row nativeRoute) error {
 // Re-read the full key and marker immediately before a destructive change.
 // Retain the journal entry until removal is confirmed.
 func (p *policy) remove(row nativeRoute) (bool, error) {
-	table, err := readTable(row.Dst.Addr().Is4(), p.log.Table)
+	table, err := p.ops.read(row.Dst.Addr().Is4(), p.log.Table)
 	if err != nil {
 		return false, err
 	}
 	if !table[row].marked {
 		return false, p.forget(row)
 	}
-	if err = changeRoute(row, false, p.log.Table); err != nil {
+	if err = p.ops.change(row, false, p.log.Table); err != nil {
 		return false, err
 	}
-	table, err = readTable(row.Dst.Addr().Is4(), p.log.Table)
+	table, err = p.ops.read(row.Dst.Addr().Is4(), p.log.Table)
 	if err != nil {
 		return false, err
 	}

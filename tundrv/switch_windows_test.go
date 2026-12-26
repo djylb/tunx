@@ -40,7 +40,7 @@ func openWindowsSwitchTest(t *testing.T, suffix string) *dev {
 		if _, err := net.InterfaceByName(name); err == nil {
 			t.Error("test interface still present")
 		}
-		o := winOps{luid: d.plat.luid}
+		o := d.plat.ops()
 		state, err := o.Inspect()
 		if err != nil || len(state.Addresses)+len(state.Routes) != 0 {
 			t.Errorf("test interface address or route cleanup incomplete: %v", err)
@@ -275,7 +275,7 @@ func TestSwitchWindowsRollback(t *testing.T) {
 		}
 	})
 	d := openWindowsSwitchTest(t, "txn")
-	native := winOps{luid: d.plat.luid}
+	native := d.plat.ops()
 	initialDNS, err := d.plat.DNS()
 	if err != nil {
 		t.Fatal(err)
@@ -349,22 +349,22 @@ func TestSwitchWindowsRollback(t *testing.T) {
 	}
 	checkWindowsTCP(t, conn, 42)
 	for _, p := range next.Addresses {
-		if !hasAddr(native.luid, p.Addr()) {
+		if !hasAddr(t, native.luid, p.Addr()) {
 			t.Error("new address missing")
 		}
 	}
 	for _, p := range next.Exclude {
-		if hasRoute(native.luid, p) {
+		if hasRoute(t, native.luid, p) {
 			t.Error("excluded route was installed")
 		}
 	}
 	for _, r := range next.Routes {
-		if hasRoute(native.luid, r.Dst) {
+		if hasRoute(t, native.luid, r.Dst) {
 			t.Error("unsplit route was installed")
 		}
 	}
 	for _, p := range []netip.Prefix{netip.MustParsePrefix("203.0.113.192/26"), netip.MustParsePrefix("2001:db8:44:0:8000::/65")} {
-		if !hasRoute(native.luid, p) {
+		if !hasRoute(t, native.luid, p) {
 			t.Error("retained route missing")
 		}
 	}

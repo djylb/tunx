@@ -43,16 +43,21 @@ func detect(d *Driver) tunx.Caps {
 	}
 	c.TAP = true
 	for _, a := range d.at {
-		if err := a.Detect(); err != nil {
+		var err error
+		if m, ok := a.(*macvlan); ok {
+			var parent *net.Interface
+			parent, err = m.detectParent()
+			if err == nil && rtnl.Wireless(parent.Name) {
+				c.AttachWarn = append(c.AttachWarn, "macvlan: the parent "+parent.Name+" is wireless; many access points accept one MAC per station only")
+			}
+		} else {
+			err = a.Detect()
+		}
+		if err != nil {
 			c.WhyAttach = append(c.WhyAttach, string(a.Kind())+": "+err.Error())
 			continue
 		}
 		c.Attach = append(c.Attach, a.Kind())
-		if m, ok := a.(*macvlan); ok {
-			if p := m.parent(); rtnl.Wireless(p) {
-				c.AttachWarn = append(c.AttachWarn, "macvlan: the parent "+p+" is wireless; many access points accept one MAC per station only")
-			}
-		}
 	}
 	return c
 }
@@ -174,21 +179,36 @@ func (*bridge) Shared() bool      { return true }
 // name resolves the bridge: configured, else br-lan, else the default
 // route's interface when it is a bridge or enslaved to one.
 func (b *bridge) name() (string, error) {
+	name := b.c.Bridge
+	if name == "" {
+		name = "br-lan"
+	}
+	ok, err := rtnl.IsBridge(name)
+	if err != nil {
+		return "", err
+	}
+	if ok {
+		return name, nil
+	}
 	if b.c.Bridge != "" {
-		if !rtnl.IsBridge(b.c.Bridge) {
-			return "", fmt.Errorf("tunx: %s is not a bridge", b.c.Bridge)
-		}
-		return b.c.Bridge, nil
+		return "", fmt.Errorf("tunx: %s is not a bridge", name)
 	}
-	if rtnl.IsBridge("br-lan") {
-		return "br-lan", nil
+	d, err := rtnl.DefaultRouteIf()
+	if err != nil {
+		return "", err
 	}
-	if d := rtnl.DefaultRouteIf(); d != "" {
-		if rtnl.IsBridge(d) {
-			return d, nil
+	if d != "" {
+		if ok, err := rtnl.IsBridge(d); err != nil || ok {
+			return d, err
 		}
-		if m := rtnl.Master(d); m != "" && rtnl.IsBridge(m) {
-			return m, nil
+		m, err := rtnl.Master(d)
+		if err != nil {
+			return "", err
+		}
+		if m != "" {
+			if ok, err := rtnl.IsBridge(m); err != nil || ok {
+				return m, err
+			}
 		}
 	}
 	return "", errors.New("tunx: no bridge found: specify the bridge interface")
@@ -270,34 +290,45 @@ type macvlan struct {
 func (*macvlan) Kind() tunx.Attach { return tunx.AttachMACVLAN }
 func (*macvlan) Shared() bool      { return false }
 
-func (m *macvlan) parent() string {
-	if m.c.Parent != "" {
-		return m.c.Parent
+func (m *macvlan) parent() (*net.Interface, error) {
+	name := m.c.Parent
+	if name == "" {
+		var err error
+		name, err = rtnl.DefaultRouteIf()
+		if err != nil {
+			return nil, err
+		}
+		if name == "" {
+			return nil, errors.New("tunx: no parent interface: specify the macvlan parent")
+		}
 	}
-	return rtnl.DefaultRouteIf()
+	return net.InterfaceByName(name)
 }
 
 func (m *macvlan) Detect() error {
-	p := m.parent()
-	if p == "" {
-		return errors.New("tunx: no parent interface: specify the macvlan parent")
-	}
-	ifi, err := net.InterfaceByName(p)
+	_, err := m.detectParent()
+	return err
+}
+
+func (m *macvlan) detectParent() (*net.Interface, error) {
+	ifi, err := m.parent()
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if _, statErr := os.Stat("/sys/module/macvlan"); statErr == nil {
-		return nil
+	if _, err = os.Stat("/sys/module/macvlan"); err == nil {
+		return ifi, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	mac, err := tunx.RandomMAC(rand.Reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	probe, err := m.create(ifi, mac)
 	if err != nil {
-		return fmt.Errorf("tunx: probe macvlan: %w", err)
+		return nil, fmt.Errorf("tunx: probe macvlan: %w", err)
 	}
-	return rtnl.DelLink(probe.Index)
+	return ifi, rtnl.DelLink(probe.Index)
 }
 
 func macvlanAlias(c Config) string { return "tunx:macvlan:" + c.Prefix }
@@ -322,7 +353,7 @@ func (m *macvlan) create(parent *net.Interface, mac net.HardwareAddr) (*net.Inte
 }
 
 func (m *macvlan) MTU() (int, error) {
-	ifi, err := net.InterfaceByName(m.parent())
+	ifi, err := m.parent()
 	if err != nil {
 		return 0, err
 	}
@@ -336,7 +367,7 @@ func (m *macvlan) Open(mac net.HardwareAddr) (tunx.Device, error) {
 	if len(mac) != 6 {
 		return nil, errors.New("tunx: macvlan needs the access MAC")
 	}
-	parent, err := net.InterfaceByName(m.parent())
+	parent, err := m.parent()
 	if err != nil {
 		return nil, err
 	}

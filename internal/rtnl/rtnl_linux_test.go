@@ -16,6 +16,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 
 	"golang.org/x/sys/unix"
 
@@ -144,7 +145,12 @@ func TestLinkAndAddrsInNetns(t *testing.T) {
 		}
 		// (DefaultRouteIf reads /proc/net/route, the process's namespace,
 		// not this thread's: not checked here.)
-		if IsBridge("t-rt0") || Master("t-rt0") != "" || Wireless("t-rt0") {
+		bridge, bridgeErr := IsBridge("t-rt0")
+		master, masterErr := Master("t-rt0")
+		if err := errors.Join(bridgeErr, masterErr); err != nil {
+			return err
+		}
+		if bridge || master != "" || Wireless("t-rt0") {
 			return errors.New("sysfs readers on a plain TAP")
 		}
 		c := IfConfig{Index: ifi.Index}
@@ -273,5 +279,12 @@ func TestUnboundIfConfig(t *testing.T) {
 	var c IfConfig
 	if _, err := c.Set(1, nil, nil); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("unbound Set: %v", err)
+	}
+}
+
+func TestDefaultRouteReadError(t *testing.T) {
+	fault := errors.New("route read failed")
+	if _, err := defaultRouteIf(iotest.ErrReader(fault)); !errors.Is(err, fault) {
+		t.Fatal(err)
 	}
 }

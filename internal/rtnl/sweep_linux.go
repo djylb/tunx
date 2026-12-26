@@ -79,7 +79,10 @@ func SweepWithin(c tunx.RouteConfig, free func(table uint32) bool) (rules, route
 		}
 		for _, b := range es {
 			e, ok := parseRoute(b)
-			if !ok || (e.table != c.Table && e.table != c.BlockTable && !c.OwnerTables.Contains(e.table)) || !free(e.table) {
+			if !ok {
+				return rules, routes, errors.Join(errors.Join(errs...), unix.EBADMSG)
+			}
+			if (e.table != c.Table && e.table != c.BlockTable && !c.OwnerTables.Contains(e.table)) || !free(e.table) {
 				continue
 			}
 			if err := requestOn(fd, unix.RTM_DELROUTE, unix.NLM_F_ACK, b, nil); err != nil {

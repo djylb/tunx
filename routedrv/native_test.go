@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"net/netip"
 	"os"
@@ -427,9 +428,11 @@ func TestNativeClaimConflict(t *testing.T) {
 	}
 }
 
+const privateGateway = "10.0.0.1"
+
 func TestOriginalPeerGateway(t *testing.T) {
 	for _, tc := range []struct{ host, network, gw string }{
-		{"192.0.2.8", "192.0.2.0/24", "10.0.0.1"},
+		{"192.0.2.8", "192.0.2.0/24", privateGateway},
 		{"2001:db8::8", "2001:db8::/64", "fe80::1"},
 	} {
 		a := netip.MustParseAddr(tc.host)
@@ -569,5 +572,117 @@ func TestJournalDecodesEarlierFieldOrder(t *testing.T) {
 	var again journal
 	if err = json.Unmarshal(b, &again); err != nil || !reflect.DeepEqual(again, want) {
 		t.Fatalf("round trip %+v, %v", again, err)
+	}
+}
+
+// Model the Darwin RIB, including the scoped copy of the uplink default.
+func TestNativeWithdrawRemoteBeforeExit(t *testing.T) {
+	gw := netip.MustParseAddr(privateGateway)
+	lan := netip.PrefixFrom(gw, 24).Masked()
+	remoteNet := netip.PrefixFrom(gw, 16).Masked()
+	sibling := remoteNet.Addr().As4()
+	sibling[1] ^= 1
+	other := netip.PrefixFrom(netip.AddrFrom4(sibling), remoteNet.Bits())
+	root := netip.PrefixFrom(netip.IPv4Unspecified(), 0)
+	uplink := nativeRoute{Link: 1, Dst: root, Gateway: gw}
+	physical := routeTable{uplink: {}, {Link: 1, Dst: lan}: {}, {Link: 1, Dst: other, Gateway: gw}: {}}
+	table := maps.Clone(physical)
+	p := &policy{links: make(map[uint64]*nativeRouter), writeJournal: func([]byte) error { return nil }}
+	p.ops = nativeOps{
+		scopedDefaults: true,
+		read: func(v4 bool, _ uint32) (routeTable, error) {
+			if !v4 {
+				return routeTable{}, nil
+			}
+			return maps.Clone(table), nil
+		},
+		change: func(row nativeRoute, add bool, _ uint32) error {
+			if _, foreign := physical[row]; foreign {
+				t.Fatal("changed physical route", row)
+			}
+			if add {
+				if _, exists := table[row]; exists {
+					return fs.ErrExist
+				}
+				table[row] = observedRoute{marked: true}
+			} else {
+				delete(table, row)
+			}
+			return nil
+		},
+		linkID: func(name string) (uint64, error) {
+			for id, r := range p.links {
+				if r.name == name {
+					return id, nil
+				}
+			}
+			return 0, net.ErrClosed
+		},
+		metric: func(*policy, uint64, bool, bool) error { return nil },
+	}
+	open := func(link uint64, name string, dst netip.Prefix) *nativeRouter {
+		t.Helper()
+		r := &nativeRouter{p: p, link: link, name: name, done: make(chan struct{})}
+		p.links[link] = r
+		if _, err := r.Set(1, []netip.Prefix{dst}, nil, netip.Addr{}, netip.Addr{}); err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	check := func() {
+		t.Helper()
+		for row := range physical {
+			if obs, ok := table[row]; !ok || obs.marked {
+				t.Fatal("lost physical route", row)
+			}
+		}
+		for row := range table {
+			if !row.Scoped && row.Link != uplink.Link && (row.Dst.Overlaps(lan) || row.Dst.Overlaps(other)) {
+				t.Fatal("shadowed physical network", row)
+			}
+		}
+	}
+	remote := open(2, "remote", remoteNet)
+	exit := open(3, "exit", root)
+	if !slices.ContainsFunc(p.log.Routes, func(row nativeRoute) bool { return row.Link == exit.link }) {
+		t.Fatal("exit did not capture traffic")
+	}
+	check()
+	scoped := uplink
+	scoped.Scoped = true
+	if !table[scoped].marked || !slices.ContainsFunc(p.log.Routes, func(row nativeRoute) bool { return row.Link == remote.link }) {
+		t.Fatal("missing remote or scoped default")
+	}
+	if err := remote.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if !table[scoped].marked || slices.ContainsFunc(p.log.Routes, func(row nativeRoute) bool { return row.Link == remote.link }) {
+		t.Fatal("incorrect routes after remote withdrawal")
+	}
+	if err := exit.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check()
+	if !maps.Equal(table, physical) || len(p.log.Routes) != 0 {
+		t.Fatal("stale routes", table, p.log.Routes)
+	}
+}
+
+func TestNativeRouteReadFailure(t *testing.T) {
+	fault := errors.New("route snapshot unavailable")
+	p := &policy{ops: nativeOps{
+		read:   func(bool, uint32) (routeTable, error) { return nil, fault },
+		change: func(nativeRoute, bool, uint32) error { t.Fatal("changed route after failed read"); return nil },
+	}}
+	dst := netip.PrefixFrom(netip.IPv4Unspecified(), 0)
+	row := nativeRoute{Link: 1, Dst: dst}
+	p.log.Routes = []nativeRoute{row}
+	r := &nativeRouter{p: p, link: row.Link}
+	if got, err := r.Set(1, []netip.Prefix{dst}, nil, netip.Addr{}, netip.Addr{}); !errors.Is(err, fault) || got != (tunx.Applied{}) {
+		t.Fatal(got, err)
+	}
+	if removed, err := p.remove(row); !errors.Is(err, fault) || removed || !slices.Contains(p.log.Routes, row) {
+		t.Fatal(removed, err)
 	}
 }

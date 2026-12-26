@@ -584,12 +584,18 @@ type routeEntry struct {
 // dumpRoutes reads every route of family fam (all tables).
 func dumpRoutes(fd int, fam uint8) ([]routeEntry, error) {
 	var out []routeEntry
+	var parseErr error
 	if err := walkDump(fd, unix.RTM_GETROUTE, unix.RTM_NEWROUTE, fam, 2, func(b []byte) {
 		if e, ok := parseRoute(b); ok {
 			out = append(out, e)
+		} else {
+			parseErr = unix.EBADMSG
 		}
 	}); err != nil {
 		return nil, err
+	}
+	if parseErr != nil {
+		return nil, parseErr
 	}
 	return out, nil
 }
@@ -602,23 +608,38 @@ func parseRoute(b []byte) (routeEntry, bool) {
 	e := routeEntry{table: uint32(b[4]), typ: b[7], protocol: b[5]}
 	fam, bits := b[0], int(b[1])
 	var dst netip.Addr
-	for a := b[unix.SizeofRtMsg:]; len(a) >= 4; {
+	for a := b[unix.SizeofRtMsg:]; len(a) != 0; {
+		if len(a) < 4 {
+			return routeEntry{}, false
+		}
 		l := int(ne.Uint16(a[0:2]))
 		if l < 4 || l > len(a) {
-			break
+			return routeEntry{}, false
 		}
 		v := a[4:l]
-		switch ne.Uint16(a[2:4]) {
-		case unix.RTA_DST:
-			dst, _ = netip.AddrFromSlice(v)
-		case unix.RTA_TABLE:
-			if len(v) >= 4 {
-				e.table = ne.Uint32(v)
+		switch typ := ne.Uint16(a[2:4]); typ {
+		case unix.RTA_DST, unix.RTA_PREFSRC, unix.RTA_GATEWAY:
+			ip, ok := netip.AddrFromSlice(v)
+			if !ok || family(ip) != fam {
+				return routeEntry{}, false
 			}
-		case unix.RTA_PREFSRC:
-			e.src, _ = netip.AddrFromSlice(v)
-		case unix.RTA_GATEWAY:
-			e.gateway, _ = netip.AddrFromSlice(v)
+			switch typ {
+			case unix.RTA_DST:
+				dst = ip
+			case unix.RTA_PREFSRC:
+				e.src = ip
+			case unix.RTA_GATEWAY:
+				e.gateway = ip
+			}
+		case unix.RTA_TABLE, unix.RTA_OIF:
+			if len(v) != 4 {
+				return routeEntry{}, false
+			}
+			if typ == unix.RTA_TABLE {
+				e.table = ne.Uint32(v)
+			} else {
+				e.oif = int(ne.Uint32(v))
+			}
 		case unix.RTA_VIA:
 			// struct rtvia has the gateway family before its address.
 			if len(v) < 2 {
@@ -629,14 +650,13 @@ func parseRoute(b []byte) (routeEntry, bool) {
 				return routeEntry{}, false
 			}
 			e.gateway = via
-		case unix.RTA_OIF:
-			if len(v) >= 4 {
-				e.oif = int(ne.Uint32(v))
-			}
 		}
 		a = a[min((l+3)&^3, len(a)):]
 	}
 	if !dst.IsValid() {
+		if bits != 0 {
+			return routeEntry{}, false
+		}
 		dst = netip.IPv4Unspecified()
 		if fam == unix.AF_INET6 {
 			dst = netip.IPv6Unspecified()

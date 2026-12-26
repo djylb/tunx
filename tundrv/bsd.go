@@ -130,8 +130,14 @@ func (o bsdOps) Inspect() (ifplan.Observed, error) {
 			if p.Addr().IsLinkLocalUnicast() {
 				binary.NativeEndian.PutUint32(req.data[24:28], uint32(ifi.Index))
 			}
+			if sockErr != nil {
+				return ifplan.Observed{}, sockErr
+			}
+			if err = ioctl(fd, siocGIFAFLAGIn6, &req); err != nil {
+				return ifplan.Observed{}, err
+			}
 			// IN6_IFF_TENTATIVE, DUPLICATED, DETACHED, DEPRECATED or OPTIMISTIC.
-			ready = sockErr == nil && ioctl(fd, siocGIFAFLAGIn6, &req) == nil && binary.NativeEndian.Uint32(req.data[:])&0x021e == 0
+			ready = binary.NativeEndian.Uint32(req.data[:])&0x021e == 0
 		}
 		out.Addresses[p] = ready
 	}
