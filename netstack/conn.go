@@ -87,10 +87,16 @@ func (c *conn) Write(p []byte) (int, error) { return c.write(p, tcpip.WriteOptio
 // before waiting to cover a notification racing with registration.
 func (c *conn) write(p []byte, opts tcpip.WriteOptions) (int, error) {
 	var r bytes.Reader
+	var entry *waiter.Entry
 	var ready <-chan struct{}
+	defer func() {
+		if entry != nil {
+			c.q.EventUnregister(entry)
+		}
+	}()
 	written := 0
 	for {
-		if err := c.ioError(&c.wd); err != nil {
+		if err := c.writeError(); err != nil {
 			return written, err
 		}
 		r.Reset(p[written:])
@@ -106,10 +112,9 @@ func (c *conn) write(p []byte, opts tcpip.WriteOptions) (int, error) {
 			}
 		case *tcpip.ErrWouldBlock:
 			if ready == nil {
-				entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventErr | waiter.EventHUp)
-				c.q.EventRegister(&entry)
-				defer c.q.EventUnregister(&entry)
-				ready = ch
+				e, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventErr | waiter.EventHUp)
+				c.q.EventRegister(&e)
+				entry, ready = &e, ch
 				continue
 			}
 			select {
@@ -132,10 +137,23 @@ func (c *udpConn) ReadFrom(p []byte) (int, net.Addr, error) {
 	return n, net.UDPAddrFromAddrPort(netip.AddrPortFrom(a.Addr, a.Port)), nil
 }
 
-func (c *conn) ioError(d *deadline) error {
+func (c *conn) readError() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.closed || d == &c.rd && c.readClosed || c.stack.isClosed() {
+	if c.readClosed {
+		return net.ErrClosed
+	}
+	return c.ioErrorLocked(&c.rd)
+}
+
+func (c *conn) writeError() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.ioErrorLocked(&c.wd)
+}
+
+func (c *conn) ioErrorLocked(d *deadline) error {
+	if c.closed || c.stack.isClosed() {
 		return net.ErrClosed
 	}
 	if !d.at.IsZero() && !d.at.After(c.stack.clock.Now()) {
@@ -147,7 +165,7 @@ func (c *conn) ioError(d *deadline) error {
 func (c *conn) TryRead(p []byte) (int, error) { return c.tryRead(p, nil) }
 
 func (c *conn) tryRead(p []byte, from *tcpip.FullAddress) (int, error) {
-	if err := c.ioError(&c.rd); err != nil {
+	if err := c.readError(); err != nil {
 		return 0, err
 	}
 	w := tcpip.SliceWriter(p)
@@ -206,7 +224,7 @@ func (c *conn) NotifyReadable(f func()) func() bool {
 		return true
 	}
 	fire := func() {
-		if (c.ioError(&c.rd) != nil || c.ep.Readiness(readEvents)&readEvents != 0) && stop() {
+		if (c.readError() != nil || c.ep.Readiness(readEvents)&readEvents != 0) && stop() {
 			f()
 		}
 	}
