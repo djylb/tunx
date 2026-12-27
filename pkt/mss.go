@@ -47,7 +47,12 @@ func ClampMSS(b []byte, f Frame, payload int) bool {
 			}
 			old := [2]byte(mss)
 			binary.BigEndian.PutUint16(mss, uint16(limit))
-			sum := adjust(binary.BigEndian.Uint16(tcp[16:]), old[:], mss)
+			lowered := [2]byte(mss)
+			if i%2 != 0 { // the value lies across two checksum words
+				old[0], old[1] = old[1], old[0]
+				lowered[0], lowered[1] = lowered[1], lowered[0]
+			}
+			sum := adjust(binary.BigEndian.Uint16(tcp[16:]), old[:], lowered[:])
 			binary.BigEndian.PutUint16(tcp[16:], sum)
 			return true
 		}
