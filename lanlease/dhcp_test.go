@@ -284,3 +284,14 @@ func TestDHCPClientLongLeaseDeadlines(t *testing.T) {
 		t.Fatalf("first deadline %v, want T1 %v", f.client.Deadline(), f.now.Add(l.T1))
 	}
 }
+
+func TestSharedEthernetDHCPIdentity(t *testing.T) {
+	f := &dhcpFixture{up: true}
+	cfg := f.config()
+	cfg.ClientID = pkt.MAC{2, 0, 0, 0, 0, 88}
+	NewDHCP(cfg).Advance(at(5000))
+	body := f.next(t, pkt.DHCPDiscover, pkt.BroadcastMAC, netip.IPv4Unspecified(), dhcpBroadcast)
+	if !bytes.Equal(dhcpOption(body, 61), append([]byte{1}, cfg.ClientID[:]...)) {
+		t.Fatal("member identity lost on shared link")
+	}
+}

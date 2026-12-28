@@ -43,17 +43,7 @@ func detect(d *Driver) tunx.Caps {
 	}
 	c.TAP = true
 	for _, a := range d.at {
-		var err error
-		if m, ok := a.(*macvlan); ok {
-			var parent *net.Interface
-			parent, err = m.detectParent()
-			if err == nil && rtnl.Wireless(parent.Name) {
-				c.AttachWarn = append(c.AttachWarn, "macvlan: the parent "+parent.Name+" is wireless; many access points accept one MAC per station only")
-			}
-		} else {
-			err = a.Detect()
-		}
-		if err != nil {
+		if err := a.Detect(); err != nil {
 			c.WhyAttach = append(c.WhyAttach, string(a.Kind())+": "+err.Error())
 			continue
 		}
@@ -62,12 +52,14 @@ func detect(d *Driver) tunx.Caps {
 	return c
 }
 
-func wants(c Config, k tunx.Attach) bool { return c.Kind == "" || c.Kind == "auto" || c.Kind == k }
-
 func attachers(c Config) []tunx.Attacher {
 	var out []tunx.Attacher
 	if wants(c, tunx.AttachBridge) {
-		out = append(out, &bridge{c: c})
+		bc := c
+		if bc.Bridge == "" && wants(c, tunx.AttachMACVLAN) {
+			bc.Bridge = bc.Parent
+		}
+		out = append(out, &bridge{c: bc})
 	}
 	if wants(c, tunx.AttachMACVLAN) {
 		out = append(out, &macvlan{c: c})
@@ -191,7 +183,7 @@ func (b *bridge) name() (string, error) {
 		return name, nil
 	}
 	if b.c.Bridge != "" {
-		return "", fmt.Errorf("tunx: %s is not a bridge", name)
+		return "", fmt.Errorf("tunx: %s is not a bridge, select an existing bridge or use automatic attachment", name)
 	}
 	d, err := rtnl.DefaultRouteIf()
 	if err != nil {
@@ -282,9 +274,10 @@ func (b *bridge) Close() error {
 // macvlan is the macvlan attachment: a private sub-interface of the
 // parent per access MAC, with that MAC.
 type macvlan struct {
-	c     Config
-	mu    sync.Mutex
-	ports map[*rawPort]struct{}
+	c      Config
+	member bool
+	mu     sync.Mutex
+	ports  map[*rawPort]struct{}
 }
 
 func (*macvlan) Kind() tunx.Attach { return tunx.AttachMACVLAN }
@@ -305,30 +298,58 @@ func (m *macvlan) parent() (*net.Interface, error) {
 	return net.InterfaceByName(name)
 }
 
-func (m *macvlan) Detect() error {
-	_, err := m.detectParent()
-	return err
+// IPMember gives a named IP endpoint a private port where possible.
+// Only IP endpoints can share the LAN MAC. A frame switch must never
+// receive this port because it forwards arbitrary Ethernet frames.
+func (d *Driver) IPMember(iface string) tunx.Attacher {
+	return &macvlan{c: Config{Prefix: d.c.Prefix, Kind: tunx.AttachMACVLAN, Parent: iface}, member: true}
 }
 
-func (m *macvlan) detectParent() (*net.Interface, error) {
+func (m *macvlan) link() (*net.Interface, bool, error) {
 	ifi, err := m.parent()
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	reason, err := rtnl.MACConstraint(ifi.Index)
+	if err != nil {
+		return nil, false, err
+	}
+	// ipvlan demultiplexes unicast by kernel-assigned IP. A raw
+	// socket on the child cannot receive replies for a userspace lease.
+	if reason == "ipvlan" {
+		return nil, false, fmt.Errorf("tunx: ipvlan interface %s receives only assigned IP addresses, use subnet forwarding with a return route", ifi.Name)
+	}
+	if reason == "" && rtnl.Wireless(ifi.Name) {
+		reason = "wireless"
+	}
+	if reason == "" {
+		return ifi, false, nil
+	}
+	if m.member && ethernetLAN(ifi) {
+		return ifi, true, nil
+	}
+	return nil, false, fmt.Errorf("tunx: %s (%s) cannot host a private macvlan, use a LAN address or subnet forwarding", ifi.Name, reason)
+}
+
+func (m *macvlan) Detect() error {
+	ifi, single, err := m.link()
+	if err != nil || single {
+		return err
 	}
 	if _, err = os.Stat("/sys/module/macvlan"); err == nil {
-		return ifi, nil
+		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return err
 	}
 	mac, err := tunx.RandomMAC(rand.Reader)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	probe, err := m.create(ifi, mac)
 	if err != nil {
-		return nil, fmt.Errorf("tunx: probe macvlan: %w", err)
+		return fmt.Errorf("tunx: probe macvlan: %w", err)
 	}
-	return ifi, rtnl.DelLink(probe.Index)
+	return rtnl.DelLink(probe.Index)
 }
 
 func macvlanAlias(c Config) string { return "tunx:macvlan:" + c.Prefix }
@@ -367,11 +388,20 @@ func (m *macvlan) Open(mac net.HardwareAddr) (tunx.Device, error) {
 	if len(mac) != 6 {
 		return nil, errors.New("tunx: macvlan needs the access MAC")
 	}
-	parent, err := m.parent()
+	parent, single, err := m.link()
 	if err != nil {
 		return nil, err
 	}
+	if single {
+		return m.track(newRawPort(parent, memberLANPort))
+	}
 	ifi, err := m.create(parent, mac)
+	if errors.Is(err, unix.EBUSY) {
+		if m.member {
+			return m.track(newRawPort(parent, memberLANPort))
+		}
+		return nil, fmt.Errorf("tunx: %s is busy, use a LAN address or subnet forwarding: %w", parent.Name, err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -393,9 +423,12 @@ func (m *macvlan) Open(mac net.HardwareAddr) (tunx.Device, error) {
 		_ = rtnl.DelLink(ifi.Index)
 		return nil, err
 	}
-	p, err := newRawPort(ifi, macvlanPort)
+	return m.track(newRawPort(ifi, macvlanPort))
+}
+
+func (m *macvlan) track(p *rawPort, err error) (tunx.Device, error) {
 	if err != nil {
-		return nil, err // newRawPort deleted the interface
+		return nil, err
 	}
 	m.mu.Lock()
 	if m.ports == nil {
@@ -425,9 +458,10 @@ func htons(v uint16) uint16 { return binary.BigEndian.Uint16(binary.NativeEndian
 type portUse uint8
 
 const (
-	macvlanPort  portUse = iota // owns the link
-	proxyLANPort                // receives incoming ARP and ND
-	hostLANPort                 // observes outgoing local service frames
+	macvlanPort   portUse = iota // owns the link
+	memberLANPort                // receives IP and neighbor traffic on the existing LAN
+	proxyLANPort                 // receives incoming ARP and ND
+	hostLANPort                  // observes outgoing local service frames
 )
 
 // rawPort is an AF_PACKET socket bound to an interface identity and direction.

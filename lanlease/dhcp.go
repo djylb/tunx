@@ -28,6 +28,7 @@ type DHCPConfig struct {
 	OnLease    func(*Lease)      // a read-only lease, or nil when withdrawn
 	MAC        pkt.MAC
 	TrustedMAC pkt.MAC
+	ClientID   pkt.MAC // Stable option 61 identity on a shared Ethernet port. Zero uses MAC.
 }
 
 type dhcpPhase uint8
@@ -263,7 +264,7 @@ func (d *DHCPClient) FinishLease(l *Lease, end LeaseEnd) {
 }
 
 func (d *DHCPClient) send(r pkt.DHCPRequestFields, target *Lease) bool {
-	r.MAC = d.cfg.MAC
+	r.MAC, r.ClientID = d.cfg.MAC, d.cfg.ClientID
 	src := r.ClientIP
 	if !src.IsValid() {
 		src = netip.IPv4Unspecified()

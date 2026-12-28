@@ -59,16 +59,7 @@ func deleteTaggedLinks(fd int, kind, alias string, index int) error {
 			case unix.IFLA_IFALIAS:
 				tagged = string(bytes.TrimSuffix(a.Value, []byte{0})) == alias
 			case unix.IFLA_LINKINFO:
-				for inner := a.Value; len(inner) >= 4; {
-					n := int(ne.Uint16(inner))
-					if n < 4 || n > len(inner) {
-						break
-					}
-					if ne.Uint16(inner[2:]) == unix.IFLA_INFO_KIND {
-						correctKind = string(bytes.TrimSuffix(inner[4:n], []byte{0})) == kind
-					}
-					inner = inner[min((n+3)&^3, len(inner)):]
-				}
+				correctKind = linkKind(a.Value) == kind
 			}
 		}
 		if tagged && correctKind {
@@ -79,4 +70,64 @@ func deleteTaggedLinks(fd int, kind, alias string, index int) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func nestedAttr(data []byte, key uint16) []byte {
+	for len(data) >= 4 {
+		n := int(ne.Uint16(data))
+		if n < 4 || n > len(data) {
+			break
+		}
+		if ne.Uint16(data[2:])&^unix.NLA_F_NESTED == key {
+			return data[4:n]
+		}
+		data = data[min((n+3)&^3, len(data)):]
+	}
+	return nil
+}
+
+func linkKind(info []byte) string {
+	return string(bytes.TrimSuffix(nestedAttr(info, unix.IFLA_INFO_KIND), []byte{0}))
+}
+
+// MACConstraint identifies links that cannot host a private macvlan.
+// A child in another namespace is invisible here; creation can still fail.
+func MACConstraint(index int) (string, error) {
+	fd, err := socket()
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	msgs, err := dump(fd, unix.RTM_GETLINK, unix.RTM_NEWLINK, unix.AF_UNSPEC)
+	if err != nil {
+		return "", err
+	}
+	for _, body := range msgs {
+		if len(body) < unix.SizeofIfInfomsg {
+			continue
+		}
+		attrs := body[unix.SizeofIfInfomsg:]
+		own := int(ne.Uint32(body[4:])) == index
+		if !own {
+			parent := nestedAttr(attrs, unix.IFLA_LINK)
+			if len(parent) < 4 || int(ne.Uint32(parent)) != index || nestedAttr(attrs, unix.IFLA_LINK_NETNSID) != nil {
+				continue
+			}
+		}
+		info := nestedAttr(attrs, unix.IFLA_LINKINFO)
+		switch linkKind(info) {
+		case "ipvlan":
+			if own {
+				return "ipvlan", nil
+			}
+			return "ipvlan parent", nil
+		case "macvlan":
+			mode := nestedAttr(nestedAttr(info, unix.IFLA_INFO_DATA), unix.IFLA_MACVLAN_MODE)
+			const passthru = 8
+			if len(mode) >= 4 && ne.Uint32(mode) == passthru {
+				return "macvlan passthru", nil
+			}
+		}
+	}
+	return "", nil
 }

@@ -27,6 +27,7 @@ type DHCPRequestFields struct {
 	Server    netip.Addr
 	XID       uint32
 	MAC       MAC
+	ClientID  MAC // Option 61 identity. Zero uses MAC.
 	Type      byte
 }
 
@@ -44,7 +45,10 @@ func EncodeDHCPRequest(r DHCPRequestFields) []byte {
 	copy(m[236:240], dhcpMagic[:])
 	m = append(m, 53, 1, r.Type)
 	m = append(m, 61, 7, 1)
-	m = append(m, r.MAC[:]...)
+	if r.ClientID == (MAC{}) {
+		r.ClientID = r.MAC
+	}
+	m = append(m, r.ClientID[:]...)
 	m = append(m, 55, 6, 1, 3, 6, 51, 58, 59)
 	if r.Requested.IsValid() {
 		a := r.Requested.As4()

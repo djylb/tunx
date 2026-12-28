@@ -50,17 +50,22 @@ func New(c Config) (*Driver, error) {
 // Name is "l2".
 func (*Driver) Name() string { return "l2" }
 
-// Attachers are the configured attachments. A named interface is joined as a
-// bridge if the configuration names it so, and by macvlan otherwise.
+func wants(c Config, k tunx.Attach) bool { return c.Kind == "" || c.Kind == "auto" || c.Kind == k }
+
+// Attachers tries a named bridge before macvlan in automatic mode.
+// An explicit attachment kind applies to named LANs too.
 func (d *Driver) Attachers(iface string) []tunx.Attacher {
 	if iface == "" {
 		return d.at
 	}
 	c := d.c
-	if c.Kind == tunx.AttachBridge && c.Bridge == iface {
-		return attachers(c)
+	c.Parent, c.Bridge = iface, iface
+	if wants(c, tunx.AttachBridge) && wants(c, tunx.AttachMACVLAN) {
+		c.Kind = tunx.AttachBridge
+		bridge := attachers(c)
+		c.Kind = tunx.AttachMACVLAN
+		return append(bridge, attachers(c)...)
 	}
-	c.Parent, c.Bridge, c.Kind = iface, iface, tunx.AttachMACVLAN
 	return attachers(c)
 }
 
