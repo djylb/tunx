@@ -50,12 +50,16 @@ func New(c Config) (*Driver, error) {
 // Name is "l2".
 func (*Driver) Name() string { return "l2" }
 
-// Attachers are the configured attachments.
+// Attachers are the configured attachments. A named interface is joined as a
+// bridge if the configuration names it so, and by macvlan otherwise.
 func (d *Driver) Attachers(iface string) []tunx.Attacher {
 	if iface == "" {
 		return d.at
 	}
 	c := d.c
+	if c.Kind == tunx.AttachBridge && c.Bridge == iface {
+		return attachers(c)
+	}
 	c.Parent, c.Bridge, c.Kind = iface, iface, tunx.AttachMACVLAN
 	return attachers(c)
 }
