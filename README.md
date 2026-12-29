@@ -61,7 +61,7 @@ for {
 
 To answer, write an IP packet with `dev.Write`. The program needs the privileges to create devices: root, `CAP_NET_ADMIN` on Linux, or an elevated process on Windows.
 
-To change addresses and routes later, call `Configure` again with a higher version. If several connections share the device, or it has DNS servers, use `Switch` with a `tunx.Plan`.
+To change addresses and routes later, call `Configure` again with a higher version. On Linux, macOS and Windows, use `Switch` with a `tunx.Plan` for shared devices or DNS settings. Closing the device unblocks reads and removes the interface.
 
 ## Send all traffic through the tunnel
 

@@ -350,18 +350,16 @@ func (s *Switch) Start(sc *lifecycle.Scope) error {
 			s.close()
 			return err
 		}
+		s.mu.Lock()
 		s.shared = dev
+		s.mu.Unlock()
 		if err = sc.Go("l2switch.broadcast", func(context.Context) error {
-			buf := make([]byte, bufSize)
-			for {
-				n, e := dev.Read(buf)
-				if e != nil {
-					return nil
+			readFrames(dev, func(b []byte) {
+				if len(b) >= pkt.EthHeader && pkt.IsGroup(pkt.MAC(b[:6])) {
+					s.fromLAN(b, nil, nil)
 				}
-				if n >= pkt.EthHeader && pkt.IsGroup(pkt.MAC(buf[:6])) {
-					s.fromLAN(buf[:n], nil, nil)
-				}
-			}
+			})
+			return nil
 		}); err != nil {
 			s.close()
 			return err
@@ -1029,13 +1027,17 @@ func (s *Switch) sendLimited(ep *Endpoint, now time.Time, ctrl bool, b []byte, f
 // readLAN reads one LAN port until it fails: the shared port (pm nil), the
 // port of access MAC *pm, or the host output (host set).
 func (s *Switch) readLAN(dev io.Reader, pm *macKey, host tunx.HostOutput) {
+	readFrames(dev, func(b []byte) { s.fromLAN(b, pm, host) })
+}
+
+func readFrames(dev io.Reader, receive func([]byte)) {
 	buf := make([]byte, bufSize)
 	for {
 		n, err := dev.Read(buf)
 		if err != nil {
 			return
 		}
-		s.fromLAN(buf[:n], pm, host)
+		receive(buf[:n])
 	}
 }
 

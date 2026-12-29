@@ -53,6 +53,7 @@ type ConflictError struct {
 	Item          string
 }
 
+// Error names both sources and the item they disagree on.
 func (e *ConflictError) Error() string {
 	return fmt.Sprintf("tunx: %q and %q conflict on %s", e.Source, e.Other, e.Item)
 }
@@ -65,6 +66,7 @@ type SwitchError struct {
 	Rollback  error
 }
 
+// Error describes the failed operation and any rollback failure.
 func (e *SwitchError) Error() string {
 	msg := fmt.Sprintf("tunx: %s: %v", e.Operation, e.Err)
 	if e.Rollback != nil {
@@ -73,6 +75,7 @@ func (e *SwitchError) Error() string {
 	return msg
 }
 
+// Unwrap returns the operation error followed by the rollback error, if any.
 func (e *SwitchError) Unwrap() []error {
 	if e.Rollback != nil {
 		return []error{e.Err, e.Rollback}

@@ -268,6 +268,22 @@ func uni(dst, src pkt.MAC) []byte {
 	return pkt.EthFrame(dst, src, 0x88b5, []byte("unicast"))
 }
 
+func TestBroadcastPort(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPort(macLAN)
+		r := newRig(t, Config{OpenBroadcast: func() (tunx.Device, error) { return p, nil }}, false)
+		a, _ := r.channel(1, 5, false, 0)
+		_, _ = a.Write(bcast(macA))
+		synctest.Wait()
+		_, _ = p.lan.Write(uni(macA, macLAN))
+		_, _ = p.lan.Write(bcast(macLAN))
+		if !bytes.Equal(a.next(t), bcast(macLAN)) {
+			t.Fatal("unexpected frame from broadcast port")
+		}
+		a.none(t)
+	})
+}
+
 // Isolation by default, LAN delivery by MAC, unknown unicast to nobody;
 // with Peer, channels of one group switch between each other.
 func TestIsolationAndPeer(t *testing.T) { synctest.Test(t, testIsolationAndPeer) }
