@@ -27,6 +27,9 @@ func dumpBodyLen(get uint16) int {
 func dumpRequest(get uint16, fam uint8, seq uint32) []byte {
 	msg := make([]byte, unix.SizeofNlMsghdr+dumpBodyLen(get))
 	msg[unix.SizeofNlMsghdr] = fam
+	if get == unix.RTM_GETLINK && fam == unix.AF_BRIDGE {
+		msg = attrU32(msg, unix.IFLA_EXT_MASK, 2) // RTEXT_FILTER_BRVLAN
+	}
 	ne.PutUint32(msg[0:4], uint32(len(msg)))
 	ne.PutUint16(msg[4:6], get)
 	ne.PutUint16(msg[6:8], unix.NLM_F_REQUEST|unix.NLM_F_DUMP)

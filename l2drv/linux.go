@@ -160,9 +160,10 @@ func openTAP(c tunx.TapConfig) (tunx.Device, error) {
 
 // bridge attaches one shared TAP to an existing bridge with hairpin mode off.
 type bridge struct {
-	c  Config
-	mu sync.Mutex
-	t  *tap
+	vid uint16
+	c   Config
+	mu  sync.Mutex
+	t   *tap
 }
 
 func (*bridge) Kind() tunx.Attach { return tunx.AttachBridge }
@@ -248,6 +249,13 @@ func (b *bridge) Open(net.HardwareAddr) (tunx.Device, error) {
 	}
 	_ = rtnl.SetIfSysctl("ipv6", t.name, "disable_ipv6", "1")
 	err = rtnl.SetMaster(t.conf.Index, bi.Index)
+	if err == nil {
+		var enabled bool
+		enabled, err = filtering(br)
+		if err == nil && enabled {
+			err = rtnl.BridgePortVLANs(bi.Index, t.conf.Index, b.vid)
+		}
+	}
 	if err == nil {
 		_ = os.WriteFile("/sys/class/net/"+t.name+"/brport/hairpin_mode", []byte("0"), 0)
 		err = rtnl.LinkUp(t.conf.Index)
@@ -373,6 +381,16 @@ func (m *macvlan) create(parent *net.Interface, mac net.HardwareAddr) (*net.Inte
 	}
 }
 
+// OpenBroadcast receives discovery before either site has learned a
+// remote MAC and can create its first private macvlan port.
+func (m *macvlan) OpenBroadcast() (tunx.Device, error) {
+	parent, err := m.parent()
+	if err != nil {
+		return nil, err
+	}
+	return m.track(newRawPort(parent, memberLANPort))
+}
+
 func (m *macvlan) MTU() (int, error) {
 	ifi, err := m.parent()
 	if err != nil {
@@ -459,6 +477,7 @@ type portUse uint8
 
 const (
 	macvlanPort   portUse = iota // owns the link
+	vlanLANPort                  // shared VLAN interface, receives all remote MACs
 	memberLANPort                // receives IP and neighbor traffic on the existing LAN
 	proxyLANPort                 // receives incoming ARP and ND
 	hostLANPort                  // observes outgoing local service frames
@@ -500,6 +519,9 @@ func newRawPort(ifi *net.Interface, use portUse) (*rawPort, error) {
 	// Both proxy NDP and private macvlan userspace addresses must hear
 	// solicitations for groups the kernel IP stack has never joined.
 	mr := unix.PacketMreq{Ifindex: int32(ifi.Index), Type: unix.PACKET_MR_ALLMULTI}
+	if use == vlanLANPort {
+		mr.Type = unix.PACKET_MR_PROMISC
+	}
 	if err = unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1); err != nil {
 		_ = p.Close()
 		return nil, err

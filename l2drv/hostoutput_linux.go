@@ -19,7 +19,11 @@ import (
 // PACKET_OUTGOING on the explicitly authorized LAN separately. A MAC or
 // link-local IP alone could be presented by another host on that LAN.
 func (b *bridge) OpenHostOutput() (tunx.HostOutput, error) {
-	return openHostOutput(b.c, tunx.AttachBridge, b.c.Bridge)
+	name := b.LANInterface()
+	if name == "" {
+		return nil, errors.New("tunx: no host interface for this VLAN")
+	}
+	return openHostOutput(b.c, tunx.AttachBridge, name)
 }
 
 func (m *macvlan) OpenHostOutput() (tunx.HostOutput, error) {

@@ -23,13 +23,13 @@ func BenchmarkLearnEvict(b *testing.B) {
 			ep := &Endpoint{Owner: 1, Conn: discard{}}
 			s.eps[1] = ep
 			for i := range n {
-				s.learn(ep, benchMAC(i), clk.Now())
+				s.learn(ep, macKey{MAC: benchMAC(i)}, clk.Now())
 			}
 			now := clk.Now().Add(EvictIdle)
 			b.ResetTimer()
 			for i := range b.N {
 				now = now.Add(EvictIdle)
-				if s.learn(ep, benchMAC(n+i), now) == nil {
+				if s.learn(ep, macKey{MAC: benchMAC(n + i)}, now) == nil {
 					b.Fatal("not learned")
 				}
 			}
@@ -47,9 +47,9 @@ func BenchmarkPrimaryPort(b *testing.B) {
 				s.eps[o] = &Endpoint{Owner: o, Conn: discard{}}
 			}
 			for i := range n {
-				s.bindMAC(s.eps[int64(i%4+1)], benchMAC(i), clk.Now(), nil)
+				s.bindMAC(s.eps[int64(i%4+1)], macKey{MAC: benchMAC(i)}, clk.Now(), nil)
 			}
-			pm := benchMAC(n - 1)
+			pm := macKey{MAC: benchMAC(n - 1)}
 			frame := bcast(macLAN)
 			b.ResetTimer()
 			for range b.N {

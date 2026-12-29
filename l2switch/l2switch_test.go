@@ -662,7 +662,7 @@ func testHostServices(t *testing.T) {
 	}
 	defer release()
 	sw.mu.Lock()
-	sw.bindMAC(ep, macA, sw.clock.Now(), nil)
+	sw.bindMAC(ep, macKey{MAC: macA}, sw.clock.Now(), nil)
 	sw.mu.Unlock()
 	send := func(b []byte, port *dgram, want bool) {
 		t.Helper()
@@ -907,14 +907,49 @@ func TestEntryOrder(t *testing.T) {
 		switch x % 4 {
 		case 0, 1:
 			// Readers take the time before the lock: arrive late.
-			s.learn(s.eps[int64(x>>4%3+1)], m, clk.Now().Add(-time.Duration(x>>24%3)*time.Second))
+			s.learn(s.eps[int64(x>>4%3+1)], macKey{MAC: m}, clk.Now().Add(-time.Duration(x>>24%3)*time.Second))
 		case 2:
 			s.mu.Lock()
-			s.removeLocked(m)
+			s.removeLocked(macKey{MAC: m})
 			s.mu.Unlock()
 		default:
 			clk.Advance(time.Duration(x>>20%3) * time.Second)
 		}
 		check(step)
 	}
+}
+
+func TestVLANLearning(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newRig(t, Config{}, true)
+		a, _ := r.channel(1, 5, true, 1)
+		b, _ := r.channel(2, 5, true, 1)
+		lan := r.at.port(macLAN).lan
+		tag := func(id uint16, dst, src pkt.MAC) []byte {
+			p := binary.BigEndian.AppendUint16(nil, id)
+			return pkt.EthFrame(dst, src, pkt.EtherVLAN, append(p, 0x88, 0xb5, 1))
+		}
+		for _, row := range []struct {
+			id  uint16
+			end *dgram
+		}{{20, a}, {30, b}} {
+			_, _ = row.end.Write(tag(row.id, macLAN, macA))
+			lan.next(t)
+		}
+		for _, row := range []struct {
+			id  uint16
+			end *dgram
+		}{{20, a}, {30, b}} {
+			msg := tag(row.id, macA, macLAN)
+			_, _ = lan.Write(msg)
+			if !bytes.Equal(row.end.next(t), msg) {
+				t.Fatal("crossed VLANs")
+			}
+		}
+		a.none(t)
+		b.none(t)
+		if s := r.sw.Stats(); s.Conflict != 0 || s.Loop != 0 || s.LANMACs != 2 {
+			t.Fatalf("stats %+v", s)
+		}
+	})
 }

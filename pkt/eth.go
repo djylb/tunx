@@ -35,6 +35,7 @@ type MAC = [6]byte
 // frame.
 type Frame struct {
 	VLANs int
+	VLAN  uint16 // outer VLAN ID, zero for untagged or priority tagged
 	// L3Off is the offset of the network header: after the tags, and after
 	// the PPPoE+PPP header of a PPPoE session frame carrying IP.
 	L3Off     int
@@ -56,6 +57,9 @@ func ParseFrame(b []byte) (Frame, bool) {
 	for f.VLANs < 2 && (et == EtherVLAN || et == EtherQinQ) {
 		if len(b) < off+VLANTag+2 {
 			return f, false
+		}
+		if f.VLANs == 0 {
+			f.VLAN = binary.BigEndian.Uint16(b[off+2:]) & 0xfff
 		}
 		off += VLANTag
 		f.VLANs++

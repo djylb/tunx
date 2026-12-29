@@ -87,6 +87,9 @@ type View interface {
 
 // Config configures a Switch.
 type Config struct {
+	// OpenBroadcast supplies the single LAN multicast reader when
+	// unicast ports are created only after learning a MAC.
+	OpenBroadcast func() (tunx.Device, error)
 	// Attacher connects the switch to the LAN; required. When it also
 	// implements tunx.HostOutputAttacher and Policy is set, the host's own
 	// LAN services (DHCP, router advertisements, neighbor answers) are
@@ -148,6 +151,7 @@ type Endpoint struct {
 
 	mu      sync.Mutex // the buckets
 	in, out pkt.BcastLimit
+	tagged  map[uint16]*[2]pkt.BcastLimit
 }
 
 func (ep *Endpoint) fits(b []byte, f pkt.Frame) bool {
@@ -165,6 +169,7 @@ func (ep *Endpoint) payload() int {
 type Stats struct {
 	Channels   int    // live channels
 	MACs       int    // learned access MACs
+	LANMACs    int    // recently observed LAN sources
 	Frames     uint64 // forwarded
 	Guarded    uint64 // dropped by the guard or the policy
 	Loop       uint64 // a MAC seen on the other side
@@ -186,6 +191,12 @@ type counters struct {
 	frames, guarded, loop, conflict, macLimit, bcast, unknown, tooBig, filtered, dropped, errors, replaced, clamped atomic.Uint64
 }
 
+// Only the outer tag selects a forwarding domain.
+type macKey struct {
+	pkt.MAC
+	vlan uint16
+}
+
 // macEntry is one learned access MAC, owned by an owner (not by one
 // channel) in that owner's group.
 //
@@ -195,7 +206,7 @@ type counters struct {
 // entry is placed by walking back from the tail: usually zero or a few
 // steps.
 type macEntry struct {
-	mac   pkt.MAC
+	mac   macKey
 	owner int64
 	group int64
 	since time.Time
@@ -263,7 +274,7 @@ func (l *macList) remove(e *macEntry) {
 // before is the owner order: older since first, the lower MAC among
 // equally old ones (the same answer for every port).
 func before(a, b *macEntry) bool {
-	return a.since.Before(b.since) || a.since.Equal(b.since) && bytes.Compare(a.mac[:], b.mac[:]) < 0
+	return a.since.Before(b.since) || a.since.Equal(b.since) && bytes.Compare(a.mac.MAC[:], b.mac.MAC[:]) < 0
 }
 
 type hostService struct {
@@ -286,10 +297,10 @@ type Switch struct {
 	host      tunx.HostOutput
 	shared    tunx.Device
 	eps       map[int64]*Endpoint // live channel by owner
-	macs      map[pkt.MAC]*macEntry
+	macs      map[macKey]*macEntry
 	lru       macList            // every entry, least recently seen first
 	owners    map[int64]*macList // each owner's entries, primary first
-	lan       map[pkt.MAC]time.Time
+	lan       map[macKey]time.Time
 	warned    time.Time
 	// warnHolder, warnPending and boundPending carry log records out of
 	// learnLocked; learn writes them after unlocking.
@@ -302,7 +313,7 @@ type Switch struct {
 
 // New returns a switch over c.Attacher; Start opens its LAN side.
 func New(c Config) *Switch {
-	return &Switch{c: c, clock: timeshim.Or(c.Clock), eps: map[int64]*Endpoint{}, macs: map[pkt.MAC]*macEntry{}, owners: map[int64]*macList{}, lan: map[pkt.MAC]time.Time{}}
+	return &Switch{c: c, clock: timeshim.Or(c.Clock), eps: map[int64]*Endpoint{}, macs: map[macKey]*macEntry{}, owners: map[int64]*macList{}, lan: map[macKey]time.Time{}}
 }
 
 func (s *Switch) log() *slog.Logger {
@@ -329,6 +340,29 @@ func (s *Switch) Start(sc *lifecycle.Scope) error {
 		s.shared = dev
 		s.mu.Unlock()
 		if err := sc.Go("l2switch.lan", func(context.Context) error { s.readLAN(dev, nil, nil); return nil }); err != nil {
+			s.close()
+			return err
+		}
+	}
+	if s.c.OpenBroadcast != nil {
+		dev, err := s.c.OpenBroadcast()
+		if err != nil {
+			s.close()
+			return err
+		}
+		s.shared = dev
+		if err = sc.Go("l2switch.broadcast", func(context.Context) error {
+			buf := make([]byte, bufSize)
+			for {
+				n, e := dev.Read(buf)
+				if e != nil {
+					return nil
+				}
+				if n >= pkt.EthHeader && pkt.IsGroup(pkt.MAC(buf[:6])) {
+					s.fromLAN(buf[:n], nil, nil)
+				}
+			}
+		}); err != nil {
 			s.close()
 			return err
 		}
@@ -423,6 +457,7 @@ func (s *Switch) Attach(ep *Endpoint) (release func(), err error) {
 		return nil, ErrInvalidEndpoint
 	}
 	ep.mu.Lock()
+	ep.tagged = nil
 	ep.in = pkt.NewBcastLimit(s.c.BcastPPS, s.c.BcastRate)
 	ep.out = pkt.NewBcastLimit(s.c.BcastPPS, s.c.BcastRate)
 	ep.mu.Unlock()
@@ -469,7 +504,7 @@ func (s *Switch) Serve(ep *Endpoint) error {
 // Stats returns the switch's state and counts.
 func (s *Switch) Stats() Stats {
 	s.mu.Lock()
-	st := Stats{Channels: len(s.eps), MACs: len(s.macs)}
+	st := Stats{Channels: len(s.eps), MACs: len(s.macs), LANMACs: len(s.lan)}
 	sources := make([]StatsSource, 0, len(s.eps))
 	for _, ep := range s.eps {
 		if ep.Stats != nil {
@@ -522,7 +557,7 @@ func (s *Switch) fromChannel(ep *Endpoint, b []byte) {
 		return
 	}
 	now := s.clock.Now()
-	port := s.learn(ep, f.Src, now)
+	port := s.learn(ep, macKey{f.Src, f.VLAN}, now)
 	if port == nil {
 		return
 	}
@@ -533,9 +568,7 @@ func (s *Switch) fromChannel(ep *Endpoint, b []byte) {
 	peer := ep.Peer && !recipient.IsValid()
 	if pkt.IsGroup(f.Dst) {
 		ctrl := pkt.IsControl(b, f)
-		ep.mu.Lock()
-		ok := ep.in.Allow(now, ctrl, len(b))
-		ep.mu.Unlock()
+		ok := s.broadcast(ep, now, ctrl, len(b), f.VLAN, false)
 		if !ok {
 			s.n.bcast.Add(1)
 			return
@@ -550,7 +583,7 @@ func (s *Switch) fromChannel(ep *Endpoint, b []byte) {
 	}
 	if peer {
 		s.mu.Lock()
-		e := s.macs[f.Dst]
+		e := s.macs[macKey{f.Dst, f.VLAN}]
 		var o *Endpoint
 		known := e != nil && e.group == ep.Group && e.owner != ep.Owner
 		if known {
@@ -704,14 +737,14 @@ func (s *Switch) peers(ep *Endpoint) []*Endpoint {
 
 // learn records src as ep's owner's MAC and returns the LAN port to send
 // its frames on; nil when the frame is dropped (counted).
-func (s *Switch) learn(ep *Endpoint, src pkt.MAC, now time.Time) tunx.Device {
+func (s *Switch) learn(ep *Endpoint, src macKey, now time.Time) tunx.Device {
 	s.mu.Lock()
 	port, done, need := s.learnLocked(ep, src, now)
 	holder, warn, bound := s.warnHolder, s.warnPending, s.boundPending
 	s.warnPending, s.boundPending = false, false
 	s.unlock()
 	if warn {
-		s.log().Warn("l2switch: a MAC held by another owner", "mac", net.HardwareAddr(src[:]).String(), "owner", ep.Owner, "holder", holder)
+		s.log().Warn("l2switch: a MAC held by another owner", "mac", net.HardwareAddr(src.MAC[:]).String(), "owner", ep.Owner, "holder", holder)
 	}
 	if bound {
 		s.logBound(ep, src)
@@ -720,10 +753,10 @@ func (s *Switch) learn(ep *Endpoint, src pkt.MAC, now time.Time) tunx.Device {
 		return port
 	}
 	// A per-MAC attacher: the port is created outside the lock.
-	dev, err := s.c.Attacher.Open(src[:])
+	dev, err := s.c.Attacher.Open(src.MAC[:])
 	if err != nil {
 		s.n.errors.Add(1)
-		s.log().Warn("l2switch: attach port", "mac", net.HardwareAddr(src[:]).String(), "err", err)
+		s.log().Warn("l2switch: attach port", "mac", net.HardwareAddr(src.MAC[:]).String(), "err", err)
 		return nil
 	}
 	s.mu.Lock()
@@ -761,7 +794,7 @@ func (s *Switch) learn(ep *Endpoint, src pkt.MAC, now time.Time) tunx.Device {
 
 // learnLocked: port and done when decided here (port nil: dropped); need
 // when a per-MAC port must be opened.
-func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tunx.Device, done, need bool) {
+func (s *Switch) learnLocked(ep *Endpoint, src macKey, now time.Time) (port tunx.Device, done, need bool) {
 	if s.closing || s.eps[ep.Owner] != ep {
 		return nil, true, false
 	}
@@ -812,7 +845,7 @@ func (s *Switch) learnLocked(ep *Endpoint, src pkt.MAC, now time.Time) (port tun
 }
 
 // bindMAC records newly admitted ownership under the switch lock.
-func (s *Switch) bindMAC(ep *Endpoint, src pkt.MAC, now time.Time, dev tunx.Device) {
+func (s *Switch) bindMAC(ep *Endpoint, src macKey, now time.Time, dev tunx.Device) {
 	e := &macEntry{mac: src, owner: ep.Owner, group: ep.Group, since: now, seen: now, port: dev}
 	s.macs[src] = e
 	s.insertSeenLocked(e)
@@ -846,9 +879,9 @@ func (s *Switch) ownedLocked(owner int64) int {
 }
 
 // logBound logs a new binding; called without the lock.
-func (s *Switch) logBound(ep *Endpoint, src pkt.MAC) {
+func (s *Switch) logBound(ep *Endpoint, src macKey) {
 	if s.c.Log != nil {
-		s.c.Log.Info("l2switch: MAC bound", "owner", ep.Owner, "group", ep.Group, "mac", net.HardwareAddr(src[:]).String())
+		s.c.Log.Info("l2switch: MAC bound", "owner", ep.Owner, "group", ep.Group, "mac", net.HardwareAddr(src.MAC[:]).String())
 	}
 }
 
@@ -863,7 +896,7 @@ func (s *Switch) evictLocked(now time.Time) bool {
 }
 
 // removeLocked deletes m's entry and returns its port to close.
-func (s *Switch) removeLocked(m pkt.MAC) tunx.Device {
+func (s *Switch) removeLocked(m macKey) tunx.Device {
 	e := s.macs[m]
 	if e == nil {
 		return nil
@@ -878,7 +911,7 @@ func (s *Switch) removeLocked(m pkt.MAC) tunx.Device {
 }
 
 // discardLocked removes m's entry; its port closes at unlock.
-func (s *Switch) discardLocked(m pkt.MAC) {
+func (s *Switch) discardLocked(m macKey) {
 	if d := s.removeLocked(m); d != nil {
 		s.trash = append(s.trash, d)
 	}
@@ -961,10 +994,31 @@ func (s *Switch) send(ep *Endpoint, b []byte, f pkt.Frame) {
 	s.n.frames.Add(1)
 }
 
-func (s *Switch) sendLimited(ep *Endpoint, now time.Time, ctrl bool, b []byte, f pkt.Frame) {
+func (s *Switch) broadcast(ep *Endpoint, now time.Time, ctrl bool, size int, vid uint16, out bool) bool {
 	ep.mu.Lock()
-	ok := ep.out.Allow(now, ctrl, len(b))
-	ep.mu.Unlock()
+	defer ep.mu.Unlock()
+	if vid == 0 {
+		if out {
+			return ep.out.Allow(now, ctrl, size)
+		}
+		return ep.in.Allow(now, ctrl, size)
+	}
+	if ep.tagged == nil {
+		ep.tagged = make(map[uint16]*[2]pkt.BcastLimit)
+	}
+	pair := ep.tagged[vid]
+	if pair == nil {
+		pair = &[2]pkt.BcastLimit{pkt.NewBcastLimit(s.c.BcastPPS, s.c.BcastRate), pkt.NewBcastLimit(s.c.BcastPPS, s.c.BcastRate)}
+		ep.tagged[vid] = pair
+	}
+	if out {
+		return pair[1].Allow(now, ctrl, size)
+	}
+	return pair[0].Allow(now, ctrl, size)
+}
+
+func (s *Switch) sendLimited(ep *Endpoint, now time.Time, ctrl bool, b []byte, f pkt.Frame) {
+	ok := s.broadcast(ep, now, ctrl, len(b), f.VLAN, true)
 	if !ok {
 		s.n.bcast.Add(1)
 		return
@@ -974,7 +1028,7 @@ func (s *Switch) sendLimited(ep *Endpoint, now time.Time, ctrl bool, b []byte, f
 
 // readLAN reads one LAN port until it fails: the shared port (pm nil), the
 // port of access MAC *pm, or the host output (host set).
-func (s *Switch) readLAN(dev io.Reader, pm *pkt.MAC, host tunx.HostOutput) {
+func (s *Switch) readLAN(dev io.Reader, pm *macKey, host tunx.HostOutput) {
 	buf := make([]byte, bufSize)
 	for {
 		n, err := dev.Read(buf)
@@ -994,7 +1048,7 @@ func (s *Switch) lanCap() int {
 }
 
 // fromLAN delivers one frame from the LAN.
-func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
+func (s *Switch) fromLAN(b []byte, pm *macKey, host tunx.HostOutput) {
 	f, ok := pkt.ParseFrame(b)
 	if !ok || pkt.IsLinkLocalGroup(f.Dst) {
 		s.n.filtered.Add(1)
@@ -1007,13 +1061,13 @@ func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
 	now := s.clock.Now()
 	var targets []*Endpoint
 	s.mu.Lock()
-	if e := s.macs[f.Src]; e != nil && now.Sub(e.seen) < MACAge {
+	if e := s.macs[macKey{f.Src, f.VLAN}]; e != nil && now.Sub(e.seen) < MACAge {
 		s.mu.Unlock()
 		s.n.loop.Add(1) // a channel's MAC from the LAN
 		return
 	}
-	if _, ok := s.lan[f.Src]; ok || len(s.lan) < s.lanCap() {
-		s.lan[f.Src] = now
+	if _, ok := s.lan[macKey{f.Src, f.VLAN}]; ok || len(s.lan) < s.lanCap() {
+		s.lan[macKey{f.Src, f.VLAN}] = now
 	}
 	switch {
 	case pkt.IsGroup(f.Dst):
@@ -1023,6 +1077,10 @@ func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
 			}
 			break
 		}
+		if s.c.OpenBroadcast != nil {
+			s.mu.Unlock()
+			return
+		}
 		// Every MAC port gets its copy: deliver it once per channel, on
 		// the owner's oldest port.
 		if e := s.macs[*pm]; e != nil && s.owners[e.owner].head == e {
@@ -1031,7 +1089,7 @@ func (s *Switch) fromLAN(b []byte, pm *pkt.MAC, host tunx.HostOutput) {
 			}
 		}
 	default:
-		if e := s.macs[f.Dst]; e != nil {
+		if e := s.macs[macKey{f.Dst, f.VLAN}]; e != nil {
 			if ep := s.eps[e.owner]; ep != nil {
 				targets = append(targets, ep)
 			}
