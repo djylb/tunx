@@ -117,8 +117,7 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 		}
 		p.released = true
 		for _, r := range p.links {
-			r.closed = true
-			close(r.done)
+			r.finish()
 		}
 		_, cleanupErr := p.sweep()
 		if p.guard != nil {
@@ -242,18 +241,65 @@ func router(c tunx.RouteConfig) (tunx.RouterFunc, error) {
 				return nil, errors.Join(err, p.guard.install(p.guard.block))
 			}
 		}
+		r.detach = p.live.Attach(link, r.ownedRoutes)
 		return r, nil
 	}, nil
 }
 
 type nativeRouter struct {
-	p       *policy
-	link    uint64
-	name    string
-	closed  bool
-	version uint64
-	plan    routePlan
-	done    chan struct{}
+	p         *policy
+	link      uint64
+	name      string
+	closed    bool
+	version   uint64
+	plan      routePlan
+	done      chan struct{}
+	detach    func()
+	installed map[nativeRoute]bool
+}
+
+// The journal is written before the system call. Only a successful add
+// by this router can establish ownership, and a missing marker ends it.
+func (r *nativeRouter) read(v4 bool) (routeTable, error) {
+	table, err := r.p.ops.read(v4, r.p.cfg.Table)
+	if err == nil {
+		for row := range r.installed {
+			if row.Dst.Addr().Is4() == v4 && !table[row].marked {
+				delete(r.installed, row)
+			}
+		}
+	}
+	return table, err
+}
+
+func (r *nativeRouter) ownedRoutes() []netip.Prefix {
+	p := r.p
+	p.Lock()
+	defer p.Unlock()
+	if r.closed || p.released || p.links[r.link] != r || len(r.installed) == 0 {
+		return nil
+	}
+	id, err := p.ops.linkID(r.name)
+	if err != nil {
+		return nil
+	}
+	if id != r.link {
+		clear(r.installed)
+		return nil
+	}
+	var routes []netip.Prefix
+	for _, v4 := range []bool{true, false} {
+		table, err := r.read(v4)
+		if err != nil {
+			continue
+		}
+		for _, row := range p.log.Routes {
+			if row.Dst.Addr().Is4() == v4 && r.installed[row] && table[row].marked {
+				routes = append(routes, row.Dst)
+			}
+		}
+	}
+	return routes
 }
 
 func (r *nativeRouter) Set(version uint64, via, throw []netip.Prefix, gw4, gw6 netip.Addr) (tunx.Applied, error) {
@@ -303,7 +349,7 @@ func (r *nativeRouter) check() (tunx.RouteCheck, error) {
 
 func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 	p := r.p
-	before, err := p.ops.read(v4, p.cfg.Table)
+	before, err := r.read(v4)
 	if err != nil {
 		return err
 	}
@@ -334,6 +380,7 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			return e
 		}
 		if id != r.link {
+			clear(r.installed)
 			return net.ErrClosed
 		}
 	}
@@ -380,9 +427,15 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			errs = append(errs, err)
 			continue
 		}
+		if !row.Scoped && !row.Gateway.IsValid() && row.Link == r.link {
+			if r.installed == nil {
+				r.installed = make(map[nativeRoute]bool)
+			}
+			r.installed[row] = true
+		}
 		added = append(added, row)
 	}
-	after, err := p.ops.read(v4, p.cfg.Table)
+	after, err := r.read(v4)
 	if err != nil {
 		return errors.Join(errors.Join(errs...), err)
 	}
@@ -469,6 +522,9 @@ func (p *policy) add(row nativeRoute) error {
 }
 
 func (p *policy) forget(row nativeRoute) error {
+	if r := p.links[row.Link]; r != nil {
+		delete(r.installed, row)
+	}
 	old := p.log.Routes
 	p.log.Routes = slices.DeleteFunc(slices.Clone(old), func(r nativeRoute) bool { return row == r })
 	if err := p.save(); err != nil {
@@ -529,9 +585,16 @@ func (r *nativeRouter) Close() error {
 			return rollback(errors.Join(err, p.guard.install(p.guard.block)))
 		}
 	}
-	r.closed = true
-	close(r.done)
+	r.finish()
 	return nil
+}
+
+func (r *nativeRouter) finish() {
+	r.closed = true
+	if r.detach != nil {
+		r.detach()
+	}
+	close(r.done)
 }
 
 type nativeGuard struct {

@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/djylb/tunx"
+	"github.com/djylb/tunx/internal/routepolicy"
 	"github.com/djylb/tunx/tundrv"
 )
 
@@ -87,6 +88,50 @@ func openCIPolicy(t *testing.T, name string, cfg tunx.RouteConfig) (func(), tunx
 		t.Fatal(a, err)
 	}
 	return release, r, g
+}
+
+func TestNativeDeviceOwnership(t *testing.T) {
+	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
+		t.Skip("requires a disposable elevated CI runner")
+	}
+	dev, err := new(tundrv.Driver).OpenTUN(tunx.TunConfig{Name: "tunx-ci%d", MTU: 1400})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dev.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	cfg := ciPolicy()
+	cfg.TransportPeers = nil
+	release := claimPolicy(t, cfg)
+	open, err := Router(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := open(dev.(interface{ Name() string }).Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.Set(1, ciVia, nil, netip.Addr{}, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	owner := dev.(tunx.RouteOwner)
+	for range 2 {
+		if _, err := r.Routes(); err != nil {
+			t.Fatal(err)
+		}
+		_, got := owner.OwnedRoutes()
+		slices.SortFunc(got, netip.Prefix.Compare)
+		if !slices.Equal(got, ciVia) {
+			t.Fatalf("owned routes %v, want %v", got, ciVia)
+		}
+	}
+	release()
+	if _, got := owner.OwnedRoutes(); len(got) != 0 {
+		t.Fatalf("owned after release: %v", got)
+	}
 }
 
 func TestNativePolicyLifecycle(t *testing.T) {
@@ -691,6 +736,149 @@ func fakeNativePolicy(t *testing.T, physical routeTable) (*policy, routeTable) {
 		metric: func(*policy, uint64, bool, bool) error { return nil },
 	}
 	return p, table
+}
+
+func TestNativeRouteReceipts(t *testing.T) {
+	p, table := fakeNativePolicy(t, routeTable{})
+	r := &nativeRouter{p: p, link: 2, name: "test", done: make(chan struct{})}
+	p.links[r.link] = r
+	var dev routepolicy.Device
+	dev.Open(r.link)
+	defer dev.Close()
+	defer p.live.Attach(r.link, r.ownedRoutes)()
+	a := nativeRoute{Link: r.link, Dst: ciVia[0]}
+	b := nativeRoute{Link: r.link, Dst: netip.MustParsePrefix("192.0.2.0/24")}
+	check := func(want ...netip.Prefix) {
+		t.Helper()
+		got := dev.Merge(nil)
+		if !slices.Equal(got, want) {
+			t.Fatalf("owned %v, want %v", got, want)
+		}
+	}
+	fault := errors.New("injected")
+	change := p.ops.change
+	p.ops.change = func(row nativeRoute, add bool, marker uint32) error {
+		if row == b && add || row == a && !add {
+			return fault
+		}
+		return change(row, add, marker)
+	}
+	if _, err := r.Set(1, []netip.Prefix{a.Dst, b.Dst}, nil, netip.Addr{}, netip.Addr{}); !errors.Is(err, fault) {
+		t.Fatal(err)
+	}
+	// A failed add has a write-ahead record. A matching foreign row
+	// arriving later must never turn that intent into a receipt.
+	table[b] = observedRoute{marked: true}
+	check(a.Dst)
+	delete(table, b)
+	if _, err := r.Set(2, nil, nil, netip.Addr{}, netip.Addr{}); !errors.Is(err, fault) {
+		t.Fatal(err)
+	}
+	check(a.Dst)
+	read := p.ops.read
+	p.ops.read = func(bool, uint32) (routeTable, error) { return nil, fault }
+	check()
+	p.ops.read = read
+	check(a.Dst)
+	table[a] = observedRoute{}
+	check()
+	table[a] = observedRoute{marked: true}
+	check()
+	delete(table, a)
+	p.ops.change = change
+	if _, err := r.Set(3, []netip.Prefix{a.Dst}, nil, netip.Addr{}, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	check(a.Dst)
+	if got := dev.Merge([]netip.Prefix{a.Dst, b.Dst}); len(got) != 2 || !slices.Contains(got, b.Dst) {
+		t.Fatal(got)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			got := dev.Merge(nil)
+			if len(got) != 0 {
+				got[0] = b.Dst
+			}
+		}
+	}()
+	for range 10 {
+		if _, err := r.Set(3, nil, nil, netip.Addr{}, netip.Addr{}); err != nil {
+			t.Error(err)
+		}
+		if _, err := r.Set(3, []netip.Prefix{a.Dst}, nil, netip.Addr{}, netip.Addr{}); err != nil {
+			t.Error(err)
+		}
+	}
+	<-done
+	check(a.Dst)
+	p.ops.linkID = func(string) (uint64, error) { return 3, nil }
+	check()
+	p.ops.linkID = func(string) (uint64, error) { return r.link, nil }
+	check()
+}
+
+func TestNativeDirectRouteScope(t *testing.T) {
+	gw := netip.MustParseAddr("192.0.2.1")
+	uplink := nativeRoute{Link: 1, Dst: netip.MustParsePrefix("0.0.0.0/0"), Gateway: gw}
+	p, _ := fakeNativePolicy(t, routeTable{uplink: {}})
+	a := &nativeRouter{p: p, link: 2, name: "first", done: make(chan struct{})}
+	b := &nativeRouter{p: p, link: 3, name: "second", done: make(chan struct{})}
+	p.links[a.link], p.links[b.link] = a, b
+	if _, err := a.Set(1, ciVia[:1], nil, netip.Addr{}, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Set(1, []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, nil, gw, netip.Addr{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := b.ownedRoutes(); len(got) != 0 {
+		t.Fatal("gateway or other interface", got)
+	}
+	if got := a.ownedRoutes(); !slices.Equal(got, ciVia[:1]) {
+		t.Fatal("direct route", got)
+	}
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.ownedRoutes(); len(got) != 0 {
+		t.Fatal("closed router", got)
+	}
+}
+
+func TestNativeDeviceReuse(t *testing.T) {
+	var old, next routepolicy.Device
+	var first, second routepolicy.State
+	old.Open(2)
+	defer old.Close()
+	started, resume := make(chan struct{}), make(chan struct{})
+	defer first.Attach(2, func() []netip.Prefix {
+		close(started)
+		<-resume
+		return ciVia
+	})()
+	done := make(chan []netip.Prefix)
+	go func() { done <- old.Merge(nil) }()
+	<-started
+	next.Open(2)
+	defer next.Close()
+	old.Close()
+	defer first.Attach(2, func() []netip.Prefix { return ciVia[1:] })()
+	close(resume)
+	if got := <-done; len(got) != 0 {
+		t.Fatal("stale read", got)
+	}
+	if got := next.Merge(nil); !slices.Equal(got, ciVia[1:]) {
+		t.Fatal("reused link", got)
+	}
+	detach := second.Attach(2, func() []netip.Prefix { return ciVia })
+	if got := next.Merge(nil); !slices.Equal(got, ciVia) {
+		t.Fatal("shared link", got)
+	}
+	detach()
+	if got := next.Merge(nil); !slices.Equal(got, ciVia[1:]) {
+		t.Fatal("remaining policy", got)
+	}
 }
 
 func TestNativeLocalUpdate(t *testing.T) {

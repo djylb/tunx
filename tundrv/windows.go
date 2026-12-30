@@ -22,6 +22,7 @@ import (
 
 	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/ifplan"
+	"github.com/djylb/tunx/internal/routepolicy"
 	"github.com/djylb/tunx/internal/winip"
 )
 
@@ -266,9 +267,10 @@ func loadPath(path string) error {
 
 // platform is the adapter's LUID and what Configure set on it.
 type platform struct {
-	index int
-	luid  uint64
-	plan  ifplan.State
+	index  int
+	luid   uint64
+	plan   ifplan.State
+	policy routepolicy.Device
 }
 
 // IP Helper calls x/sys does not wrap (netioapi.h).
@@ -296,7 +298,7 @@ func (p *platform) init(x *dev, c tunx.TunConfig) error {
 		return errors.New("tunx: not a Wintun device")
 	}
 	p.luid = nt.LUID()
-	return p.ipInterfaces(func(row *windows.MibIpInterfaceRow) error {
+	err := p.ipInterfaces(func(row *windows.MibIpInterfaceRow) error {
 		p.index = int(row.InterfaceIndex)
 		row.DadTransmits, row.RouterDiscoveryBehavior = 0, 0 // RouterDiscoveryDisabled
 		row.ForwardingEnabled = 0
@@ -311,6 +313,10 @@ func (p *platform) init(x *dev, c tunx.TunConfig) error {
 		}
 		return writeMTU(row, c.MTU)
 	})
+	if err == nil {
+		p.policy.Open(p.luid)
+	}
+	return err
 }
 
 // ipInterfaces visits each enabled family of the same adapter.
@@ -349,7 +355,10 @@ func (x *dev) MTU() int {
 }
 
 // close: Windows removes the adapter's addresses and routes with it.
-func (p *platform) close() error { return p.plan.Close(p) }
+func (p *platform) close() error {
+	p.policy.Close()
+	return p.plan.Close(p)
+}
 
 func (x *dev) Switch(version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
 	plans = slices.Clone(plans)
@@ -525,4 +534,7 @@ func (*Driver) Forwarding(ipv6 bool) (bool, error) { return hostForwards(forward
 
 func (x *dev) Index() int { return x.plat.index }
 
-func (x *dev) OwnedRoutes() ([]netip.Prefix, []netip.Prefix) { return x.plat.plan.Owned() }
+func (x *dev) OwnedRoutes() ([]netip.Prefix, []netip.Prefix) {
+	addrs, routes := x.plat.plan.Owned()
+	return addrs, x.plat.policy.Merge(routes)
+}

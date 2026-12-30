@@ -28,7 +28,10 @@ func (p *platform) setMTU(mtu int) error {
 	return unix.IoctlSetIfreqMTU(fd, &req)
 }
 
-func (p *platform) close() error { return p.plan.Close(p) }
+func (p *platform) close() error {
+	p.policy.Close()
+	return p.plan.Close(p)
+}
 
 func (x *dev) Switch(version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
 	plans = slices.Clone(plans)

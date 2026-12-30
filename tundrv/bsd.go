@@ -17,6 +17,7 @@ import (
 
 	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/ifplan"
+	"github.com/djylb/tunx/internal/routepolicy"
 )
 
 // Native interface creation needs root. Each address family forwards independently.
@@ -41,10 +42,11 @@ func detect() tunx.Caps {
 
 // platform is what Configure set on the interface.
 type platform struct {
-	index int
-	name  string
-	plan  ifplan.State
-	seq   atomic.Int32 // numbers the routing messages
+	index  int
+	name   string
+	plan   ifplan.State
+	policy routepolicy.Device
+	seq    atomic.Int32 // numbers the routing messages
 }
 
 // init records the interface identity and brings the link up.
@@ -65,7 +67,13 @@ func (p *platform) init(x *dev, _ tunx.TunConfig) error {
 		return err
 	}
 	ifr.flags |= unix.IFF_UP
-	return ioctl(fd, unix.SIOCSIFFLAGS, &ifr)
+	if err := ioctl(fd, unix.SIOCSIFFLAGS, &ifr); err != nil {
+		return err
+	}
+	if runtime.GOOS == "darwin" {
+		p.policy.Open(uint64(p.index))
+	}
+	return nil
 }
 
 // configure applies the versioned address and route plan to this interface.
@@ -374,4 +382,7 @@ func (*Driver) Forwarding(ipv6 bool) (bool, error) { return hostForwarding(ipv6)
 
 func (x *dev) Index() int { return x.plat.index }
 
-func (x *dev) OwnedRoutes() ([]netip.Prefix, []netip.Prefix) { return x.plat.plan.Owned() }
+func (x *dev) OwnedRoutes() ([]netip.Prefix, []netip.Prefix) {
+	addrs, routes := x.plat.plan.Owned()
+	return addrs, x.plat.policy.Merge(routes)
+}
