@@ -47,7 +47,7 @@ func verifyGuard(t *testing.T, g tunx.Guard, block bool) {
 				t.Fatal(winStatus(getFilter.Name, code))
 			}
 			keys := firewallKeys(ciPolicy().PriorityBase)
-			if rule.flags&1 == 0 || rule.provider == nil || *rule.provider != keys.Provider || rule.sub != keys.Sublayer || (rule.layer != connect4 && rule.layer != connect6) {
+			if (rule.flags&1 != 0) != block || rule.provider == nil || *rule.provider != keys.Provider || rule.sub != keys.Sublayer || (rule.layer != connect4 && rule.layer != connect6) {
 				t.Fatal("wrong filter lifetime, owner or ALE direction")
 			}
 			if rule.action == fwpBlock {
@@ -328,4 +328,63 @@ func checkWFPContainers(h uintptr, present bool) error {
 		return winStatus(getSub.Name, code)
 	}
 	return nil
+}
+
+func TestWFPFilterLifetime(t *testing.T) {
+	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
+		t.Skip("requires an elevated WFP session")
+	}
+	cfg := ciPolicy()
+	claimPolicy(t, cfg)
+	g := openGuard(t, cfg).(*nativeGuard)
+	for _, block := range []bool{false, true, true, false} {
+		if err := g.SetBlock(block); err != nil {
+			t.Fatal(err)
+		}
+		verifyGuard(t, g, block)
+		if ok, err := g.firewall.intact(g.p); err != nil || !ok {
+			t.Fatalf("block=%t: intact=%t, err=%v", block, ok, err)
+		}
+	}
+	// Simulate a restart with the journal and containers but no filters.
+	p := g.p
+	if err := withEngine(func(h uintptr) error {
+		n, err := removeFilters(h, firewallKeys(cfg.PriorityBase))
+		if err == nil && n != len(g.firewall.ids) {
+			return fmt.Errorf("removed %d filters, want %d", n, len(g.firewall.ids))
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Lose the first journal write after the containers have been removed.
+	// The next recovery must tolerate the entire WFP hierarchy being absent.
+	failure := errors.New("journal write failed")
+	p.writeJournal = func([]byte) error { return failure }
+	_, err := p.recover()
+	p.writeJournal = p.store.write
+	if !errors.Is(err, failure) {
+		t.Fatalf("first recovery: %v", err)
+	}
+	guardRemoval(t, g)()
+	for range 2 {
+		if swept, err := p.recover(); err != nil || swept.Rules != 0 || p.log.Anchor {
+			t.Fatalf("recovery: %+v, anchor=%t, err=%v", swept, p.log.Anchor, err)
+		}
+	}
+}
+
+func TestWFPFilterFlags(t *testing.T) {
+	for _, block := range []bool{false, true} {
+		for _, permit := range []bool{false, true} {
+			rule := newWFPFilter(wfpKeys{}, nil, connect4, block, permit, nil)
+			if (rule.flags&1 != 0) != block || !rule.activeFor(block) || rule.activeFor(!block) {
+				t.Errorf("block=%t permit=%t: flags=%#x", block, permit, rule.flags)
+			}
+			rule.flags |= 0x20
+			if rule.activeFor(block) {
+				t.Error("disabled filter reported active")
+			}
+		}
+	}
 }

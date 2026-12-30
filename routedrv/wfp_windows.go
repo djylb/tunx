@@ -108,13 +108,15 @@ type wfpFilter struct {
 }
 
 const (
-	fwpUint8       = 1
-	fwpUint16      = 2
-	fwpUint32      = 3
-	fwpUint64      = 4
-	fwpByteArray16 = 11
-	fwpBlock       = 0x1001
-	fwpPermit      = 0x1002
+	filterPersistent = 0x1
+	filterDisabled   = 0x20
+	fwpUint8         = 1
+	fwpUint16        = 2
+	fwpUint32        = 3
+	fwpUint64        = 4
+	fwpByteArray16   = 11
+	fwpBlock         = 0x1001
+	fwpPermit        = 0x1002
 )
 
 type provider struct {
@@ -181,6 +183,10 @@ func transaction(h uintptr, fn func() error) (err error) {
 	return winStatus(txnCommit.Name, code)
 }
 
+func (rule *wfpFilter) activeFor(block bool) bool {
+	return rule.flags&filterDisabled == 0 && (rule.flags&filterPersistent != 0) == block
+}
+
 func (f *firewall) intact(p *policy) (bool, error) {
 	keys := firewallKeys(p.cfg.PriorityBase)
 	ok := len(f.ids) > 0
@@ -195,7 +201,7 @@ func (f *firewall) intact(p *policy) (bool, error) {
 			if err := winStatus(getFilter.Name, code); err != nil {
 				return err
 			}
-			ok = rule.provider != nil && *rule.provider == keys.Provider && rule.sub == keys.Sublayer && rule.flags&0x21 == 1
+			ok = rule.provider != nil && *rule.provider == keys.Provider && rule.sub == keys.Sublayer && rule.activeFor(p.guard.block || p.live.Pending)
 			_, _, _ = freeWFP.Call(uintptr(winip.Pointer(&rule)))
 			if !ok {
 				break
@@ -339,6 +345,21 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 	})
 }
 
+func newWFPFilter(keys wfpKeys, name *uint16, layer windows.GUID, block, permit bool, conds []condition) wfpFilter {
+	action, weight := uint32(fwpBlock), uintptr(0)
+	if permit {
+		action, weight = fwpPermit, 15
+	}
+	filter := wfpFilter{display: displayData{name: name}, layer: layer, sub: keys.Sublayer, provider: &keys.Provider, weight: wfpValue{fwpUint8, weight}, count: uint32(len(conds)), action: action}
+	if block {
+		filter.flags = filterPersistent
+	}
+	if len(conds) > 0 {
+		filter.conditions = &conds[0]
+	}
+	return filter
+}
+
 func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []netip.AddrPort, block bool) ([]uint64, error) {
 	var err error
 	var app *byteBlob
@@ -356,14 +377,7 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 	var ids []uint64
 	for _, layer := range connectLayers {
 		add := func(permit bool, conds ...condition) error {
-			action, weight := uint32(fwpBlock), uintptr(0)
-			if permit {
-				action, weight = fwpPermit, 15
-			}
-			filter := wfpFilter{display: displayData{name: name}, layer: layer, sub: keys.Sublayer, flags: 1, provider: &keys.Provider, weight: wfpValue{fwpUint8, weight}, count: uint32(len(conds)), action: action}
-			if len(conds) > 0 {
-				filter.conditions = &conds[0]
-			}
+			filter := newWFPFilter(keys, name, layer, block, permit, conds)
 			var id uint64
 			status, _, _ := filterAdd.Call(h, uintptr(winip.Pointer(&filter)), 0, uintptr(winip.Pointer(&id)))
 			if status != 0 {
