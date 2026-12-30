@@ -64,8 +64,8 @@ type displayData struct {
 	_    *uint16 // description
 }
 type byteBlob struct {
-	_ uint32 // size
-	_ *byte  // data
+	size uint32
+	data *byte
 }
 
 // sublayer mirrors a WFP C struct; its field order must match fwpmtypes.h, so it is not reordered for alignment.
@@ -123,7 +123,7 @@ type provider struct {
 	key     windows.GUID
 	display displayData
 	flags   uint32
-	_       byteBlob
+	data    byteBlob
 	service *uint16
 }
 
@@ -224,9 +224,9 @@ type enumTemplate struct {
 	_        uintptr
 }
 
-func removeFilters(h uintptr, keys wfpKeys) (int, error) {
+func removeFilters(h uintptr, keys wfpKeys, layers []windows.GUID) (int, error) {
 	var count int
-	for _, layer := range connectLayers {
+	for _, layer := range layers {
 		n, err := removeLayerFilters(h, keys, layer)
 		count += n
 		if err != nil {
@@ -276,8 +276,8 @@ func removeLayerFilters(h uintptr, keys wfpKeys, layer windows.GUID) (count int,
 	}
 }
 
-func removeObjects(h uintptr, keys wfpKeys) (int, error) {
-	count, err := removeFilters(h, keys)
+func removeObjects(h uintptr, keys wfpKeys, layers []windows.GUID) (int, error) {
+	count, err := removeFilters(h, keys, layers)
 	if err != nil {
 		return 0, err
 	}
@@ -310,7 +310,7 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 				if keys.journal() != p.log.Firewall {
 					return fmt.Errorf("tunx: WFP journal does not match policy %d", p.cfg.PriorityBase)
 				}
-				if _, e := removeFilters(h, keys); e != nil {
+				if _, e := removeFilters(h, keys, connectLayers[:]); e != nil {
 					return e
 				}
 			}
@@ -474,7 +474,7 @@ func flushAnchor(p *policy) (int, error) {
 	err := withEngine(func(h uintptr) error {
 		return transaction(h, func() error {
 			var e error
-			count, e = removeObjects(h, firewallKeys(p.cfg.PriorityBase))
+			count, e = removeObjects(h, firewallKeys(p.cfg.PriorityBase), connectLayers[:])
 			return e
 		})
 	})

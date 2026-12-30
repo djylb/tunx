@@ -349,7 +349,7 @@ func TestWFPFilterLifetime(t *testing.T) {
 	// Simulate a restart with the journal and containers but no filters.
 	p := g.p
 	if err := withEngine(func(h uintptr) error {
-		n, err := removeFilters(h, firewallKeys(cfg.PriorityBase))
+		n, err := removeFilters(h, firewallKeys(cfg.PriorityBase), connectLayers[:])
 		if err == nil && n != len(g.firewall.ids) {
 			return fmt.Errorf("removed %d filters, want %d", n, len(g.firewall.ids))
 		}
