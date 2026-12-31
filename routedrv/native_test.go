@@ -122,6 +122,8 @@ func TestNativeDeviceOwnership(t *testing.T) {
 		t.Skip("requires a disposable elevated CI runner")
 	}
 	dev := openCIDevice(t)
+	owner := dev.(tunx.RouteOwner)
+	_, before := owner.OwnedRoutes() // the subnets of the addresses, where the system adds them
 	cfg := ciPolicy()
 	cfg.TransportPeers = nil
 	release := claimPolicy(t, cfg)
@@ -136,20 +138,21 @@ func TestNativeDeviceOwnership(t *testing.T) {
 	if _, err = r.Set(1, ciVia, nil, netip.Addr{}, netip.Addr{}); err != nil {
 		t.Fatal(err)
 	}
-	owner := dev.(tunx.RouteOwner)
+	want := slices.Concat(before, ciVia)
+	slices.SortFunc(want, netip.Prefix.Compare)
 	for range 2 {
 		if _, err := r.Routes(); err != nil {
 			t.Fatal(err)
 		}
 		_, got := owner.OwnedRoutes()
 		slices.SortFunc(got, netip.Prefix.Compare)
-		if !slices.Equal(got, ciVia) {
-			t.Fatalf("owned routes %v, want %v", got, ciVia)
+		if !slices.Equal(got, want) {
+			t.Fatalf("owned routes %v, want %v", got, want)
 		}
 	}
 	release()
-	if _, got := owner.OwnedRoutes(); len(got) != 0 {
-		t.Fatalf("owned after release: %v", got)
+	if _, got := owner.OwnedRoutes(); !slices.Equal(got, before) {
+		t.Fatalf("owned after release: %v, want %v", got, before)
 	}
 }
 
