@@ -90,10 +90,10 @@ func openCIPolicy(t *testing.T, name string, cfg tunx.RouteConfig) (func(), tunx
 	return release, r, g
 }
 
-func TestNativeDeviceOwnership(t *testing.T) {
-	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
-		t.Skip("requires a disposable elevated CI runner")
-	}
+// openCIDevice opens a tunnel device with an address of each family, which
+// macOS requires before it accepts routes over the interface.
+func openCIDevice(t *testing.T) tunx.Device {
+	t.Helper()
 	dev, err := new(tundrv.Driver).OpenTUN(tunx.TunConfig{Name: "tunx-ci%d", MTU: 1400})
 	if err != nil {
 		t.Fatal(err)
@@ -103,10 +103,25 @@ func TestNativeDeviceOwnership(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	// macOS refuses routes over an interface that has no address of the family.
-	if _, err := dev.(tunx.Configurable).Configure(1, []netip.Prefix{netip.MustParsePrefix("198.18.91.1/24"), netip.MustParsePrefix("2001:db8:91::1/64")}, nil); err != nil {
-		t.Fatal(err)
+	wait := addressNotifications(t)
+	for {
+		a, e := dev.(tunx.Configurable).Configure(1, []netip.Prefix{netip.MustParsePrefix("198.18.91.1/24"), netip.MustParsePrefix("2001:db8:91::1/64")}, nil)
+		if e == nil {
+			break
+		}
+		if wait == nil || a != (tunx.Applied{V4: 1}) {
+			t.Fatal(e)
+		}
+		wait()
 	}
+	return dev
+}
+
+func TestNativeDeviceOwnership(t *testing.T) {
+	if os.Getenv("TUNX_PRIVILEGED_CI") != "1" {
+		t.Skip("requires a disposable elevated CI runner")
+	}
+	dev := openCIDevice(t)
 	cfg := ciPolicy()
 	cfg.TransportPeers = nil
 	release := claimPolicy(t, cfg)
@@ -154,26 +169,7 @@ func TestNativePolicyLifecycle(t *testing.T) {
 		saveCrashGuard(t, g)
 		os.Exit(37) // Deliberately skip Close and every test cleanup.
 	}
-	dev, err := new(tundrv.Driver).OpenTUN(tunx.TunConfig{Name: "tunx-ci%d", MTU: 1400})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := dev.Close(); err != nil {
-			t.Error(err)
-		}
-	})
-	wait := addressNotifications(t)
-	for {
-		a, e := dev.(tunx.Configurable).Configure(1, []netip.Prefix{netip.MustParsePrefix("198.18.91.1/24"), netip.MustParsePrefix("2001:db8:91::1/64")}, nil)
-		if e == nil {
-			break
-		}
-		if wait == nil || a != (tunx.Applied{V4: 1}) {
-			t.Fatal(e)
-		}
-		wait()
-	}
+	dev := openCIDevice(t)
 	name := dev.(interface{ Name() string }).Name()
 	link, err := interfaceID(name)
 	if err != nil {
