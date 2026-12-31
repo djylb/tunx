@@ -103,6 +103,10 @@ func TestNativeDeviceOwnership(t *testing.T) {
 			t.Error(err)
 		}
 	})
+	// macOS refuses routes over an interface that has no address of the family.
+	if _, err := dev.(tunx.Configurable).Configure(1, []netip.Prefix{netip.MustParsePrefix("198.18.91.1/24"), netip.MustParsePrefix("2001:db8:91::1/64")}, nil); err != nil {
+		t.Fatal(err)
+	}
 	cfg := ciPolicy()
 	cfg.TransportPeers = nil
 	release := claimPolicy(t, cfg)
