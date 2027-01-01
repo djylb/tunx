@@ -18,6 +18,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -317,8 +318,9 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	if err = changeRoute(replaced, true, cfg.Table+1); err != nil {
 		t.Fatal(err)
 	}
+	removeForeign := sync.OnceValue(func() error { return changeRoute(replaced, false, cfg.Table+1) })
 	t.Cleanup(func() {
-		if e := changeRoute(replaced, false, cfg.Table+1); e != nil {
+		if e := removeForeign(); e != nil {
 			t.Error(e)
 		}
 	})
@@ -351,7 +353,7 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	if _, err = r.Routes(); !errors.Is(err, net.ErrClosed) {
 		t.Fatal(err)
 	}
-	if err = changeRoute(replaced, false, cfg.Table+1); err != nil {
+	if err = removeForeign(); err != nil {
 		t.Fatal(err)
 	}
 	crash()
