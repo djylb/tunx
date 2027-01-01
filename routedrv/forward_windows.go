@@ -88,6 +88,20 @@ func (f ForwardInterface) SetForwarding(on bool) error {
 	return err
 }
 
+// ForwardGuard blocks the forwarded packets that arrive on an interface, or
+// those that leave through it if Outgoing is set.
+type ForwardGuard struct {
+	Interface ForwardInterface
+	Outgoing  bool
+}
+
+func (g ForwardGuard) filter() ForwardRule {
+	if g.Outgoing {
+		return ForwardRule{Outgoing: g.Interface.LUID}
+	}
+	return ForwardRule{Incoming: g.Interface.LUID}
+}
+
 // ForwardPolicy names a private WFP provider and sublayer. The caller serializes
 // read/replace and owns restoration of interface flags before removing guards.
 type ForwardPolicy struct{ Provider, Sublayer windows.GUID }
@@ -111,11 +125,11 @@ func (p ForwardPolicy) State() ([]byte, error) {
 	return out, err
 }
 
-// Replace atomically replaces the record and all rules, blocking other forwarded
-// packets arriving on guarded interfaces. Soft permits respect other sublayers.
+// Replace atomically replaces the record and all rules, blocking the forwarded
+// packets that a guard covers and no rule permits. Soft permits respect other sublayers.
 // Nonpersistent objects survive a process crash but not a reboot. An empty
 // record removes the policy after the caller has restored the interfaces.
-func (p ForwardPolicy) Replace(state []byte, guard []ForwardInterface, rules []ForwardRule) error {
+func (p ForwardPolicy) Replace(state []byte, guard []ForwardGuard, rules []ForwardRule) error {
 	if len(state) == 0 && (len(guard) != 0 || len(rules) != 0) || uint64(len(state)) > 0xffffffff {
 		return windows.ERROR_INVALID_PARAMETER
 	}
@@ -139,11 +153,11 @@ func (p ForwardPolicy) Replace(state []byte, guard []ForwardInterface, rules []F
 			if e := winStatus(sublayerAdd.Name, code); e != nil {
 				return e
 			}
-			for _, f := range guard {
-				if f.LUID == 0 {
+			for _, g := range guard {
+				if g.Interface.LUID == 0 {
 					return windows.ERROR_INVALID_PARAMETER
 				}
-				if e := addForward(h, keys, name, ForwardRule{Incoming: f.LUID}, f.IPv6); e != nil {
+				if e := addForward(h, keys, name, g.filter(), g.Interface.IPv6); e != nil {
 					return e
 				}
 			}
@@ -191,9 +205,16 @@ func forwardFilter(pin *runtime.Pinner, keys wfpKeys, name *uint16, r ForwardRul
 		pin.Pin(&v)
 		return condition{key, 0, wfpValue{0x100, uintptr(winip.Pointer(&v))}}
 	}
-	conds := []condition{link(localInterface, r.Incoming)}
-	if r.Outgoing != 0 {
-		conds = []condition{prefix(sourceAddress, r.Source), prefix(destinationAddress, r.Destination), conds[0], link(forwardInterface, r.Outgoing)}
+	permit := r.Incoming != 0 && r.Outgoing != 0
+	var conds []condition
+	if permit {
+		conds = append(conds, prefix(sourceAddress, r.Source), prefix(destinationAddress, r.Destination))
 	}
-	return newWFPFilter(keys, name, layer, false, r.Outgoing != 0, conds)
+	if r.Incoming != 0 {
+		conds = append(conds, link(localInterface, r.Incoming))
+	}
+	if r.Outgoing != 0 {
+		conds = append(conds, link(forwardInterface, r.Outgoing))
+	}
+	return newWFPFilter(keys, name, layer, false, permit, conds)
 }

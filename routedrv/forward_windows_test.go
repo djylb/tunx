@@ -39,7 +39,12 @@ func TestForwardFilterScope(t *testing.T) {
 			t.Fatal(r)
 		}
 		allow := forwardFilter(&pin, wfpKeys{}, nil, r, tc.family == 1)
-		deny := forwardFilter(&pin, wfpKeys{}, nil, ForwardRule{Incoming: 7}, tc.family == 1)
+		link := ForwardInterface{LUID: 7, IPv6: tc.family == 1}
+		deny := forwardFilter(&pin, wfpKeys{}, nil, ForwardGuard{Interface: link}.filter(), link.IPv6)
+		out := forwardFilter(&pin, wfpKeys{}, nil, ForwardGuard{Interface: link, Outgoing: true}.filter(), link.IPv6)
+		if out.action != fwpBlock || out.count != 1 || out.conditions.key != forwardInterface || out.weight != deny.weight || out.layer != deny.layer {
+			t.Fatal("incorrect guard of outgoing packets")
+		}
 		if allow.action != fwpPermit || deny.action != fwpBlock || deny.count != 1 || deny.conditions.key != localInterface || allow.count != 4 || allow.weight.value <= deny.weight.value || allow.layer != forwardLayers[tc.family] || deny.layer != allow.layer {
 			t.Fatal("incorrect scope or priority")
 		}
