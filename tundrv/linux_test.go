@@ -184,12 +184,12 @@ func TestLinuxTUNGrowsInPlace(t *testing.T) {
 				err = dev.SetMTU(65000)
 				if room < 65000 {
 					if !errors.Is(err, errors.ErrUnsupported) || dev.MTU() != 1400 {
-						return fmt.Errorf("small buffers: MTU %d, %v", dev.MTU(), err)
+						return fmt.Errorf("small buffers: MTU %d, %w", dev.MTU(), err)
 					}
 					return pass(1000)
 				}
 				if err != nil || dev.MTU() != 65000 {
-					return fmt.Errorf("grown MTU %d, %v", dev.MTU(), err)
+					return fmt.Errorf("grown MTU %d, %w", dev.MTU(), err)
 				}
 				return pass(60000)
 			})
