@@ -1136,6 +1136,7 @@ func TestNativeManyRoutes(t *testing.T) {
 func TestNativeKeptBlock(t *testing.T) {
 	old := nativeRoute{Link: 2, Dst: netip.MustParsePrefix("192.0.2.0/24")}
 	open := func(t *testing.T, was, keep bool) (*policy, routeTable, *[]bool, *int) {
+		t.Helper()
 		p, table := fakeNativePolicy(t, routeTable{})
 		table[old] = observedRoute{marked: true}
 		p.log = journal{Anchor: true, Routes: []nativeRoute{old}}
