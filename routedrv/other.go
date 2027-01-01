@@ -31,3 +31,5 @@ func bindSocket(_ tunx.RouteConfig, _ string, _ int, _ syscall.RawConn) error {
 
 func updatePolicy(tunx.RouteConfig, tunx.RoutePolicy) error        { return tunx.ErrNoDriver }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, tunx.ErrNoDriver }
+
+func recoverFailOpen(c tunx.RouteConfig) error { return c.Validate() }

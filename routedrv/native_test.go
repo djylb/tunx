@@ -448,7 +448,7 @@ func testPeerUpdates(t *testing.T, r tunx.Router, g tunx.Guard) {
 		if err = r.UpdatePolicy(tunx.RoutePolicy{TransportPeers: next}); err != nil {
 			t.Fatal(err)
 		}
-		intact, e := g.(*nativeGuard).firewall.intact(r.(*nativeRouter).p)
+		intact, e := g.(*nativeGuard).p.firewall.intact(r.(*nativeRouter).p)
 		if e != nil || !intact {
 			t.Fatal("peer guard readback", intact, e)
 		}

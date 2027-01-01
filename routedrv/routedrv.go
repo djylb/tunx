@@ -30,7 +30,8 @@
 // The guard is a PF anchor below "tunx/", which is reserved for this
 // package. Its hook is the first filter rule, is restored after a reload of
 // the ruleset and stays, empty, after the cleanup. PF must not skip the
-// uplink.
+// uplink. Packets that arrive on another interface can be steered into the
+// tunnel: see [tunx.SteerRouter]. Those rules share the anchor.
 //
 // Windows uses IP Helper routes, sets the metric of the tunnel interface to
 // 1 while it has a plan, and binds the transport sockets to the uplink. The
@@ -104,6 +105,14 @@ func Recover(c tunx.RouteConfig) (Swept, error) {
 	}
 	return swept, err
 }
+
+// RecoverFailOpen is for a process that sees the owner of a policy end without
+// closing it. It gives back what the policy took without having to block: a
+// guard that does not block goes, and steered packets follow the routes of the
+// host again, except those of entries with Retain, which are dropped. The
+// rest stays for the next Claim. It fails with fs.ErrExist while the policy is
+// claimed. Only on macOS does a policy leave such rules behind.
+func RecoverFailOpen(c tunx.RouteConfig) error { return recoverFailOpen(c) }
 
 // RecoverWithin is Recover for a policy that lost some of its tables to other
 // programs. It removes the rules of the policy, but routes only from the given

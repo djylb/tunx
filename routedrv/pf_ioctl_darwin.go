@@ -194,6 +194,16 @@ func stateKill(p *policy, peers []netip.AddrPort, block bool, state []byte) (kil
 			return kill, false
 		}
 	}
+	return killOf(state, src, dst), true
+}
+
+// killOf selects exactly this state, with the addresses in the order given.
+func killOf(state, src, dst []byte) (kill pfKill) {
+	af, proto := state[pfFamily], state[pfProtocol]
+	addrSize := 16
+	if af == unix.AF_INET {
+		addrSize = 4
+	}
 	kill.family, kill.proto, kill.variant = af, proto, state[pfVariant]
 	fill := func(field *pfKillEndpoint, host []byte) {
 		copy(field.addr[:], host[:addrSize])
@@ -201,17 +211,27 @@ func stateKill(p *policy, peers []netip.AddrPort, block bool, state []byte) (kil
 			field.mask[i] = 255
 		}
 		copy(field.xport[:], host[16:20])
-		if transport || proto == unix.IPPROTO_ICMP || proto == unix.IPPROTO_ICMPV6 {
-			field.op = 2
-		} // PF_OP_EQ
+		switch proto {
+		case unix.IPPROTO_TCP, unix.IPPROTO_UDP, unix.IPPROTO_ICMP, unix.IPPROTO_ICMPV6:
+			field.op = 2 // PF_OP_EQ
+		}
 	}
 	fill(&kill.src, src)
 	fill(&kill.dst, dst)
 	copy(kill.iface[:], state[pfInterface:pfLAN])
-	return kill, true
+	return kill
 }
 
 func disconnectPFStates(p *policy, peers []netip.AddrPort, block bool) error {
+	return killStates(func(state []byte) []pfKill {
+		if kill, conflict := stateKill(p, peers, block, state); conflict {
+			return []pfKill{kill}
+		}
+		return nil
+	})
+}
+
+func killStates(choose func(state []byte) []pfKill) error {
 	fd, err := unix.Open("/dev/pf", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -222,8 +242,7 @@ func disconnectPFStates(p *policy, peers []netip.AddrPort, block bool) error {
 		return err
 	}
 	for i := 0; i < len(states); i += pfStateSize {
-		kill, conflict := stateKill(p, peers, block, states[i:i+pfStateSize])
-		if conflict {
+		for _, kill := range choose(states[i : i+pfStateSize]) {
 			if err = pfIO(fd, 41, &kill); err != nil {
 				return err
 			}

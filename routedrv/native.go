@@ -71,8 +71,11 @@ type policy struct {
 	log          journal
 	links        map[uint64]*nativeRouter
 	guard        *nativeGuard
+	firewall     firewall
 	live         routepolicy.State
-	released     bool
+	// failed is the last check error reported; a repeat is not.
+	failed   string
+	released bool
 }
 
 var claims = struct {
@@ -585,6 +588,10 @@ func (r *nativeRouter) Close() error {
 			return rollback(errors.Join(err, p.guard.install(p.guard.block)))
 		}
 	}
+	if err := p.firewall.unlink(p, r.link); err != nil {
+		p.links[r.link] = r
+		return rollback(err)
+	}
 	r.finish()
 	return nil
 }
@@ -598,12 +605,8 @@ func (r *nativeRouter) finish() {
 }
 
 type nativeGuard struct {
-	p *policy
-
-	firewall                 firewall
+	p                        *policy
 	block, closed, temporary bool
-	// failed is the last check error reported; a repeat is not.
-	failed string
 }
 
 func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
@@ -626,7 +629,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 		}
 		g := &nativeGuard{p: p}
 		if err = g.install(block); err != nil {
-			return nil, errors.Join(err, p.ops.closeGuard(&g.firewall, p))
+			return nil, errors.Join(err, p.ops.closeGuard(&p.firewall, p))
 		}
 		p.guard = g
 		return g, nil
@@ -634,7 +637,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 }
 
 func (g *nativeGuard) install(block bool) error {
-	if err := g.p.ops.replace(&g.firewall, g.p, g.p.live.TransportPeers, block || g.p.live.Pending); err != nil {
+	if err := g.p.ops.replace(&g.p.firewall, g.p, g.p.live.TransportPeers, block || g.p.live.Pending); err != nil {
 		return err
 	}
 	g.block = block
@@ -662,7 +665,7 @@ func (g *nativeGuard) Close() error {
 	if g.p.released {
 		return net.ErrClosed
 	}
-	if err := g.p.ops.closeGuard(&g.firewall, g.p); err != nil {
+	if err := g.p.ops.closeGuard(&g.p.firewall, g.p); err != nil {
 		return err
 	}
 	g.closed = true
@@ -702,23 +705,29 @@ func watchGuard(ctx context.Context, closed <-chan struct{}, ticks <-chan time.T
 func (r *nativeRouter) checkGuard() {
 	p := r.p
 	p.Lock()
-	if r.closed || p.guard == nil {
+	if r.closed || p.guard == nil && !p.firewall.steers() {
 		p.Unlock()
 		return
 	}
-	g := p.guard
 	restored := 0
-	intact, err := g.firewall.intact(p)
+	intact, err := p.firewall.intact(p)
 	if err == nil && !intact {
-		err = g.install(g.block)
+		if g := p.guard; g != nil {
+			err = g.install(g.block)
+		} else {
+			err = p.firewall.repair(p)
+		}
 		if err == nil {
 			restored = 1
 		}
 	}
 	if err == nil {
-		g.failed = ""
-	} else if msg := err.Error(); msg != g.failed {
-		g.failed = msg
+		err = p.firewall.fault()
+	}
+	if err == nil {
+		p.failed = ""
+	} else if msg := err.Error(); msg != p.failed {
+		p.failed = msg
 	} else {
 		err = nil // reported already
 	}

@@ -145,3 +145,5 @@ func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 	return rules.UpdatePolicy(next)
 }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, nil }
+
+func recoverFailOpen(c tunx.RouteConfig) error { return c.Validate() }

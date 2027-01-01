@@ -132,16 +132,16 @@ func damageGuard(t *testing.T, g tunx.Guard) {
 	ng := g.(*nativeGuard)
 	checkDrift := func() {
 		t.Helper()
-		if ok, err := ng.firewall.intact(ng.p); err != nil || ok {
+		if ok, err := ng.p.firewall.intact(ng.p); err != nil || ok {
 			t.Fatal("PF drift not detected", ok, err)
 		}
 		if err := ng.SetBlock(ng.block); err != nil {
 			t.Fatal(err)
 		}
-		if ok, err := ng.firewall.intact(ng.p); err != nil || !ok {
+		if ok, err := ng.p.firewall.intact(ng.p); err != nil || !ok {
 			root, _ := pf("-s", "rules")
 			actual, _ := anchorRules(ng.p.cfg)
-			t.Fatalf("PF repair incomplete %v %v\nroot:\n%s\nanchor:\n%s\nwant:\n%s", ok, err, root, actual, ng.firewall.readback)
+			t.Fatalf("PF repair incomplete %v %v\nroot:\n%s\nanchor:\n%s\nwant:\n%s", ok, err, root, actual, ng.p.firewall.readback)
 		}
 	}
 	if _, err := runPF(nil, "pass out all no state\n", "-a", anchor(ng.p.cfg), "-R", "-f", "-"); err != nil {

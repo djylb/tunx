@@ -202,7 +202,7 @@ func (p *policy) updatePolicy(next tunx.RoutePolicy) error {
 		},
 		Permit: func(peers []netip.AddrPort) error {
 			if g := p.guard; g != nil {
-				return p.ops.replace(&g.firewall, p, peers, g.block || p.live.Pending)
+				return p.ops.replace(&p.firewall, p, peers, g.block || p.live.Pending)
 			}
 			return nil
 		},
@@ -228,11 +228,11 @@ func (p *policy) finish() error {
 		return nil
 	}
 	if g.temporary {
-		if err := p.ops.closeGuard(&g.firewall, p); err != nil {
+		if err := p.ops.closeGuard(&p.firewall, p); err != nil {
 			return err
 		}
 		p.guard = nil
 		return nil
 	}
-	return p.ops.replace(&g.firewall, p, p.live.TransportPeers, false)
+	return p.ops.replace(&p.firewall, p, p.live.TransportPeers, false)
 }

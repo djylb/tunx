@@ -354,6 +354,73 @@ type SourceRouter interface {
 	SetSourceRoutes(version uint64, via []Route, throw []netip.Prefix, gw4, gw6 netip.Addr) (Applied, error)
 }
 
+// SteerRouter is a Router that can also take packets arriving on other
+// interfaces. The routes of its own interface do not reach those where the
+// host looks up forwarded packets in a scope of their own, as macOS does for
+// a shared connection. The router on macOS implements it.
+type SteerRouter interface {
+	Router
+	// Steer replaces the list for this interface, all of it or nothing. A
+	// repeated call with the same list verifies it in the system and repairs
+	// it; Watch repairs it too. Close withdraws it.
+	//
+	// While the routes of the host cannot be read, packets keep the way known
+	// last, or are dropped where none is known. That is no error of Steer;
+	// RouteConfig.Report receives it from Watch.
+	//
+	// If the process ends without Close, the packets are dropped until the
+	// next claim. Another process may release them before, see Retain.
+	Steer(list []Steering) error
+}
+
+// Steering sends packets arriving on another interface into the interface of
+// the router instead of along the routes of the host.
+//
+// Packets to addresses of the host itself, multicast and link-local ones are
+// never part of it, nor are packets within Source. The longest prefix wins
+// among the entries, and a route of the host over another interface, other
+// than its default route, wins from any destination it is not wider than.
+type Steering struct {
+	// Interface is where the packets arrive.
+	Interface string
+	// Source is the range of their senders. It selects the address family.
+	Source netip.Prefix
+	// Destinations are the ranges to steer, and Exclude what to leave to the
+	// host within them.
+	Destinations, Exclude []netip.Prefix
+	// Gateway is the next hop on the router's interface. Without one the
+	// packets are dropped.
+	Gateway netip.Addr
+	// Inbound sends the answers back to connections that come from the
+	// router's interface. Without it they follow the routes of the host.
+	Inbound bool
+	// Retain keeps the packets dropped after the process ended without Close
+	// when routedrv.RecoverFailOpen releases the other entries.
+	Retain bool
+}
+
+// Validate checks the entry before any change of the system.
+func (s Steering) Validate() error {
+	if s.Interface == "" {
+		return errors.New("tunx: steering without an interface")
+	}
+	if !s.Source.IsValid() || s.Source.Addr().Is4In6() || s.Source != s.Source.Masked() {
+		return fmt.Errorf("tunx: invalid steering source %v", s.Source)
+	}
+	v4 := s.Source.Addr().Is4()
+	for _, list := range [...][]netip.Prefix{s.Destinations, s.Exclude} {
+		for _, d := range list {
+			if !d.IsValid() || d.Addr().Is4In6() || d.Addr().Is4() != v4 {
+				return fmt.Errorf("tunx: invalid steering range %v from %v", d, s.Source)
+			}
+		}
+	}
+	if g := s.Gateway; g.IsValid() && (g.Is4() != v4 || g.Is4In6() || g.Zone() != "" || g.IsUnspecified()) {
+		return fmt.Errorf("tunx: invalid steering gateway %v", g)
+	}
+	return nil
+}
+
 // RouteCheck is what Router.Routes found.
 type RouteCheck struct {
 	// Version identifies the desired plan at the time of the check.

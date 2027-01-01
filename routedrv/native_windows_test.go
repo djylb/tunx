@@ -34,7 +34,7 @@ func TestWFPLayouts(t *testing.T) {
 
 func verifyGuard(t *testing.T, g tunx.Guard, block bool) {
 	t.Helper()
-	f := &g.(*nativeGuard).firewall
+	f := &g.(*nativeGuard).p.firewall
 	var blocks int
 	err := withEngine(func(h uintptr) error {
 		if e := checkWFPContainers(h, true); e != nil {
@@ -74,7 +74,7 @@ func verifyGuard(t *testing.T, g tunx.Guard, block bool) {
 
 func guardRemoval(t *testing.T, g tunx.Guard) func() {
 	t.Helper()
-	ids := slices.Clone(g.(*nativeGuard).firewall.ids)
+	ids := slices.Clone(g.(*nativeGuard).p.firewall.ids)
 	return func() {
 		var h windows.Handle
 		code, _, _ := engineOpen.Call(0, 10, 0, 0, uintptr(unsafe.Pointer(&h)))
@@ -149,7 +149,7 @@ func checkHostSettings(t *testing.T, link uint64) func(bool) {
 
 func damageGuard(t *testing.T, g tunx.Guard) {
 	t.Helper()
-	id := g.(*nativeGuard).firewall.ids[0]
+	id := g.(*nativeGuard).p.firewall.ids[0]
 	if err := withEngine(func(h uintptr) error {
 		code, _, _ := filterDelete.Call(h, uintptr(id))
 		return winStatus(filterDelete.Name, code)
@@ -161,7 +161,7 @@ func damageGuard(t *testing.T, g tunx.Guard) {
 func verifyPeers(t *testing.T, g tunx.Guard, peers []netip.AddrPort) {
 	t.Helper()
 	counts := make(map[netip.AddrPort]int)
-	f := &g.(*nativeGuard).firewall
+	f := &g.(*nativeGuard).p.firewall
 	err := withEngine(func(h uintptr) error {
 		for _, id := range f.ids {
 			var filter *wfpFilter
@@ -242,7 +242,7 @@ func statefulUplink(*testing.T, string, netip.Addr) func(bool) { return func(boo
 
 func saveCrashGuard(t *testing.T, g tunx.Guard) {
 	t.Helper()
-	data, err := json.Marshal(g.(*nativeGuard).firewall.ids)
+	data, err := json.Marshal(g.(*nativeGuard).p.firewall.ids)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func readCrashGuard(t *testing.T, path string) func() {
 		t.Fatal(err)
 	}
 	g := new(nativeGuard)
-	if err = json.Unmarshal(data, &g.firewall.ids); err != nil {
+	if err = json.Unmarshal(data, &g.p.firewall.ids); err != nil {
 		t.Fatal(err)
 	}
 	verifyGuard(t, g, true)
@@ -367,7 +367,7 @@ func TestWFPFilterLifetime(t *testing.T) {
 			t.Fatal(err)
 		}
 		verifyGuard(t, g, block)
-		if ok, err := g.firewall.intact(g.p); err != nil || !ok {
+		if ok, err := g.p.firewall.intact(g.p); err != nil || !ok {
 			t.Fatalf("block=%t: intact=%t, err=%v", block, ok, err)
 		}
 	}
@@ -375,8 +375,8 @@ func TestWFPFilterLifetime(t *testing.T) {
 	p := g.p
 	if err := withEngine(func(h uintptr) error {
 		n, err := removeFilters(h, firewallKeys(cfg.PriorityBase), connectLayers[:])
-		if err == nil && n != len(g.firewall.ids) {
-			return fmt.Errorf("removed %d filters, want %d", n, len(g.firewall.ids))
+		if err == nil && n != len(g.p.firewall.ids) {
+			return fmt.Errorf("removed %d filters, want %d", n, len(g.p.firewall.ids))
 		}
 		return err
 	}); err != nil {

@@ -16,9 +16,28 @@ import (
 	"github.com/djylb/tunx"
 )
 
-type firewall struct{ rules, readback string }
+// firewall is the one rule group of a policy. It holds the steering of every
+// router, then the guard.
+type firewall struct {
+	guard           *guardRules
+	steer           map[uint64]steerList           // by link
+	known           map[string][]netip.Prefix      // ranges of the last readable host table
+	unread          error                          // why known is in use
+	load            func(*firewall, *policy) error // replaced in tests
+	rules, readback string
+}
+
+type guardRules struct {
+	peers []netip.AddrPort
+	block bool
+}
+
 type firewallJournal struct {
-	Token uint64 `json:"token"`
+	// Steer are the rules that may be in force, for the connections of a
+	// crashed run. Rest is what RecoverFailOpen leaves of the group.
+	Steer []steerRule `json:"steer,omitempty"`
+	Rest  string      `json:"rest,omitempty"`
+	Token uint64      `json:"token"`
 }
 
 func pf(args ...string) (string, error) {
@@ -71,6 +90,10 @@ func flushAnchor(p *policy) (int, error) {
 		}
 		count = len(strings.Split(strings.TrimSpace(rules), "\n"))
 	}
+	if err = disconnectSteered(p.log.Firewall.Steer, nil, false); err != nil {
+		return count, err
+	}
+	p.log.Firewall.Steer, p.log.Firewall.Rest = nil, ""
 	// pfctl writes its receipt directly to the locked file. It survives a
 	// process exit between kernel enablement and the next JSON journal write.
 	token, err := tokenReceipt(p.store.lock)
@@ -101,12 +124,8 @@ func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 	_, _ = fmt.Fprintf(&b, "pass out on lo0 all no state tag %s\n", tag)
 	for _, id := range sortedLinks(p) {
 		name := p.links[id].name
-		// Only identifiers suitable for the PF grammar may enter a rule.
-		for _, ch := range name {
-			valid := ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_'
-			if !valid {
-				return "", errors.New("tunx: invalid PF interface name")
-			}
+		if !pfName(name) {
+			return "", errPFName
 		}
 		_, _ = fmt.Fprintf(&b, "pass out on %s all no state tag %s\n", name, tag)
 	}
@@ -114,6 +133,10 @@ func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 		_, _ = fmt.Fprintf(&b, "pass out proto { tcp udp } from any to %s port = %d user = %d no state tag %s\n", peer.Addr(), peer.Port(), os.Geteuid(), tag)
 	}
 	if block {
+		// What the host itself sends to steered senders does not leave.
+		for _, s := range p.firewall.steered() {
+			_, _ = fmt.Fprintf(&b, "pass out on %s %s from any to %s no state tag %s\n", s.Interface, pfFamilyName(s.Source), s.Source, tag)
+		}
 		_, _ = fmt.Fprintf(&b, "pass out inet6 proto 58 all icmp6-type { 133 134 135 136 } no state tag %s\n", tag)
 		_, _ = fmt.Fprintf(&b, "pass out inet proto udp from any port 67:68 to any port 67:68 no state tag %s\n", tag)
 		_, _ = fmt.Fprintf(&b, "pass out inet6 proto udp from any port 546:547 to any port 546:547 no state tag %s\n", tag)
@@ -147,6 +170,10 @@ func (f *firewall) intact(p *policy) (bool, error) {
 	root, err := pf("-s", "rules")
 	if err != nil || !hasFilterHook(root) {
 		return false, err
+	}
+	// The addresses and routes of the host may have changed since.
+	if rules, _, e := f.render(p); e != nil || rules != f.rules {
+		return false, e
 	}
 	actual, err := anchorRules(p.cfg)
 	return actual != "" && actual == f.readback, err
@@ -210,11 +237,47 @@ func loadAnchor(p *policy, rules string) error {
 }
 
 func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error {
-	root, err := pf("-s", "rules")
+	old := f.guard
+	f.guard = &guardRules{peers: slices.Clone(peers), block: block}
+	if err := f.apply(p); err != nil {
+		f.guard = old
+		return err
+	}
+	return nil
+}
+
+// render writes the rules the policy wants now, the steering first. Trouble
+// with that never holds back the guard.
+func (f *firewall) render(p *policy) (string, []steerRule, error) {
+	steer := f.steerRules(p)
+	if f.guard == nil {
+		return steerText(steer), steer, nil
+	}
+	guard, err := pfRules(p, f.guard.peers, f.guard.block)
+	return steerText(steer) + guard, steer, err
+}
+
+// rest is what stays of the rules when the process ends without closing.
+func (f *firewall) rest(rules string, steer []steerRule) string {
+	rest := steerText(retained(steer))
+	if f.guard != nil && f.guard.block {
+		rest += strings.TrimPrefix(rules, steerText(steer))
+	}
+	return rest
+}
+
+func (f *firewall) apply(p *policy) error {
+	if f.load != nil {
+		return f.load(f, p)
+	}
+	rules, steer, err := f.render(p)
 	if err != nil {
 		return err
 	}
-	rules, err := pfRules(p, peers, block)
+	if rules == "" {
+		return f.withdraw(p)
+	}
+	root, err := pf("-s", "rules")
 	if err != nil {
 		return err
 	}
@@ -232,6 +295,12 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 			return err
 		}
 	}
+	// Without the rules in force connections took the way of the host.
+	lapsed := !hasFilterHook(root)
+	if !lapsed {
+		actual, e := anchorRules(p.cfg)
+		lapsed = e != nil || actual == "" || actual != f.readback
+	}
 	if !hasFilterHook(root) {
 		if err = installFilterHook(); err != nil {
 			return err
@@ -239,6 +308,16 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 	}
 	if err = enablePF(p); err != nil {
 		return err
+	}
+	// Written ahead: what was steered until now, and what will be.
+	old := p.log.Firewall
+	rest := f.rest(rules, steer)
+	if rest != old.Rest || !slices.Equal(steer, old.Steer) {
+		p.log.Firewall.Steer, p.log.Firewall.Rest = slices.Concat(old.Steer, steer), rest
+		if err = p.save(); err != nil {
+			p.log.Firewall = old
+			return err
+		}
 	}
 	if err = loadAnchor(p, rules); err != nil {
 		return err
@@ -248,17 +327,37 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 	if err == nil && strings.TrimSpace(canonical) == "" {
 		err = errors.New("tunx: PF anchor missing after replacement")
 	}
+	if err == nil && f.guard != nil {
+		err = disconnectPFStates(p, f.guard.peers, f.guard.block)
+	}
 	if err == nil {
-		err = disconnectPFStates(p, peers, block)
+		err = disconnectSteered(old.Steer, steer, lapsed)
 	}
 	if err != nil {
 		undo := loadAnchor(p, f.rules)
 		return errors.Join(err, undo)
 	}
 	f.rules, f.readback = rules, canonical
+	if !slices.Equal(p.log.Firewall.Steer, steer) {
+		p.log.Firewall.Steer = steer
+		return p.save()
+	}
 	return nil
 }
-func (*firewall) close(p *policy) error {
+
+// close ends the guard. The steering stays until its routers close.
+func (f *firewall) close(p *policy) error {
+	old := f.guard
+	f.guard = nil
+	if err := f.apply(p); err != nil {
+		f.guard = old
+		return err
+	}
+	return nil
+}
+
+func (f *firewall) withdraw(p *policy) error {
+	f.rules, f.readback = "", ""
 	if !p.log.Anchor {
 		return nil
 	}

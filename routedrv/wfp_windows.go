@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/internal/winip"
 )
 
@@ -149,6 +150,14 @@ func (keys wfpKeys) journal() firewallJournal {
 }
 
 type firewall struct{ ids []uint64 }
+
+// The router of this system does not steer packets of other interfaces.
+func (*firewall) steers() bool         { return false }
+func (*firewall) repair(*policy) error { return nil }
+func (*firewall) fault() error         { return nil }
+
+func recoverFailOpen(c tunx.RouteConfig) error { return c.Validate() }
+func (*firewall) unlink(*policy, uint64) error { return nil }
 
 func withEngine(fn func(uintptr) error) (err error) {
 	var h windows.Handle
