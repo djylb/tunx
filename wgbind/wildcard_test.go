@@ -90,8 +90,10 @@ func exchange(t *testing.T, b *Bind, recv []conn.ReceiveFunc, at netip.AddrPort,
 func TestWildcardAnswersFromTheAddressReached(t *testing.T) {
 	b, recv, port := openWildcard(t, listenUDP, "0.0.0.0")
 	hosts := []string{"127.0.0.1"}
-	if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
-		hosts = append(hosts, "127.0.0.2", "127.0.0.3") // all of 127/8 is local there
+	if runtime.GOOS == "linux" {
+		// All of 127/8 is local there. Windows receives on these addresses
+		// too, but refuses a source that no interface has.
+		hosts = append(hosts, "127.0.0.2", "127.0.0.3")
 	}
 	for _, host := range hosts {
 		at := netip.AddrPortFrom(netip.MustParseAddr(host), port)
