@@ -479,6 +479,11 @@ type RoutePolicy struct {
 	// TransportPeers identifies the TCP and UDP endpoints that carry the tunnel.
 	// Covered endpoints get host route exceptions. macOS and Windows also
 	// permit them through the exit guard. Linux uses the socket mark.
+	//
+	// An endpoint that no uplink of the host reaches has no exception until one
+	// does; the rest of the policy applies. Only sockets bound with
+	// routedrv.BindSocket stay out of the tunnel meanwhile: they fail, while an
+	// unbound one would enter it.
 	TransportPeers []netip.AddrPort
 }
 

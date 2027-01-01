@@ -11,8 +11,10 @@
 // Every socket that carries the tunnel needs [BindSocket], in the Control of
 // net.Dialer and net.ListenConfig, also after a reconnect and for
 // unconnected UDP. List the peers in TransportPeers: a route that covers one
-// gets an exception for it. Run Router.Watch while the policy is active. It
-// repairs missing routes; on macOS and Windows it also checks the guard.
+// gets an exception for it. The exception comes only once the host itself
+// has a way to the peer, so a socket without the binding can loop. Run
+// Router.Watch while the policy is active. It repairs missing routes; on macOS
+// and Windows it also checks the guard.
 //
 // A throw prefix stays on the path of the host. The longer prefix wins, and
 // throw wins a tie.
