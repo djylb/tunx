@@ -361,6 +361,9 @@ func TestNativePolicyLifecycle(t *testing.T) {
 		t.Fatal(swept, err)
 	}
 	afterRecover = readCrashGuard(t, witness) // it still blocks
+	if kept, e := BlockKept(cfg); e != nil || !kept {
+		t.Fatal(kept, e)
+	}
 	release, _, err = ClaimKeepingBlock(cfg)
 	if err != nil {
 		t.Fatal(err)

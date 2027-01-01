@@ -176,7 +176,7 @@ func (p *policy) load() error {
 // step, without the devices and peers of that owner, and is in force until the
 // first guard of this claim takes its place.
 func (p *policy) takeOver(keep bool) (Swept, error) {
-	keep = keep && p.log.Anchor && p.log.Firewall.Block
+	keep = keep && p.blocked()
 	if keep {
 		p.firewall.adopt(p)
 		p.guard = &nativeGuard{p: p, block: true, held: true}
@@ -185,6 +185,17 @@ func (p *policy) takeOver(keep bool) (Swept, error) {
 		}
 	}
 	return p.sweep(keep)
+}
+
+// blocked reports whether the last owner left a block.
+func (p *policy) blocked() bool { return p.log.Anchor && p.log.Firewall.Block }
+
+func blockKept(c tunx.RouteConfig) (bool, error) {
+	p, err := openPolicy(c)
+	if err != nil {
+		return false, err
+	}
+	return p.blocked(), p.store.close()
 }
 
 func recoverFailOpen(c tunx.RouteConfig) (Swept, error) {

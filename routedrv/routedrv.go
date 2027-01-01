@@ -126,6 +126,11 @@ func Recover(c tunx.RouteConfig) (Swept, error) {
 // while the policy is claimed.
 func RecoverFailOpen(c tunx.RouteConfig) (Swept, error) { return recoverFailOpen(c) }
 
+// BlockKept reports whether an owner that ended without closing its guard left
+// the host blocked, as RecoverFailOpen does. It changes nothing, and fails with
+// fs.ErrExist while the policy is claimed.
+func BlockKept(c tunx.RouteConfig) (bool, error) { return blockKept(c) }
+
 // RecoverWithin is Recover for a policy that lost some of its tables to other
 // programs. It removes the rules of the policy, but routes only from the given
 // tables: an empty range leaves them all. Tables exist on Linux only.

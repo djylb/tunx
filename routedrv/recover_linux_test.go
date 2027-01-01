@@ -58,6 +58,9 @@ func TestKeptBlockInNetns(t *testing.T) {
 			if err = blocks("after the crash", true); err != nil {
 				return err
 			}
+			if kept, e := BlockKept(cfg); e != nil || !kept {
+				return fmt.Errorf("kept %t, %w", kept, e)
+			}
 			for range 2 { // the first of them ends before it opens its guard
 				release, _, e := ClaimKeepingBlock(cfg)
 				if e != nil {
@@ -90,6 +93,9 @@ func TestKeptBlockInNetns(t *testing.T) {
 		swept, err := Recover(cfg)
 		if err == nil && swept.Rules == 0 {
 			err = errors.New("nothing recovered")
+		}
+		if kept, e := BlockKept(cfg); e != nil || kept {
+			err = errors.Join(err, e, fmt.Errorf("kept %t after the recovery", kept))
 		}
 		return errors.Join(err, blocks("recovered", false))
 	})

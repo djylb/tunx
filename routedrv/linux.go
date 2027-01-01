@@ -171,6 +171,18 @@ func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, nil }
 
+func blockKept(c tunx.RouteConfig) (bool, error) {
+	if err := c.Validate(); err != nil {
+		return false, err
+	}
+	release, err := rtnl.Claim(c)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	return rtnl.Blocks(c)
+}
+
 func recoverFailOpen(c tunx.RouteConfig) (Swept, error) {
 	if err := c.Validate(); err != nil {
 		return Swept{}, err
