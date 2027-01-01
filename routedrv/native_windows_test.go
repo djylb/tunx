@@ -204,6 +204,31 @@ func verifyPeers(t *testing.T, g tunx.Guard, peers []netip.AddrPort) {
 	}
 }
 
+// Windows 7 reports every entry as NETMGMT.
+func TestLocalDelivery(t *testing.T) {
+	for _, x := range []struct {
+		dst                        string
+		protocol, origin, loopback uint32
+		want                       bool
+	}{
+		{"192.0.2.17/32", windows.MIB_IPPROTO_LOCAL, windows.NlroManual, 1, true},
+		{"192.0.2.17/32", windows.MIB_IPPROTO_NETMGMT, windows.NlroManual, 1, true},
+		{"192.0.2.255/32", windows.MIB_IPPROTO_NETMGMT, windows.NlroManual, 1, true},
+		{"2001:db8::5/128", windows.MIB_IPPROTO_NETMGMT, windows.NlroManual, 1, true},
+		{"127.0.0.0/8", windows.MIB_IPPROTO_NETMGMT, windows.NlroManual, 0, true},
+		{"224.0.0.0/4", windows.MIB_IPPROTO_NETMGMT, windows.NlroWellKnown, 0, true},
+		{"ff00::/8", windows.MIB_IPPROTO_LOCAL, windows.NlroManual, 0, true},
+		{"224.0.0.251/32", windows.MIB_IPPROTO_NETMGMT, windows.NlroManual, 0, false},
+		{"192.0.2.0/24", windows.MIB_IPPROTO_LOCAL, windows.NlroManual, 0, false},
+		{"203.0.113.9/32", windows.MIB_IPPROTO_NETMGMT, windows.NlroManual, 0, false},
+	} {
+		r := windows.MibIpForwardRow2{Protocol: x.protocol, Origin: x.origin, Loopback: uint8(x.loopback)}
+		if got := deliversLocally(&r, netip.MustParsePrefix(x.dst)); got != x.want {
+			t.Errorf("%s protocol %d origin %d: %v, want %v", x.dst, x.protocol, x.origin, got, x.want)
+		}
+	}
+}
+
 func TestWindowsStatus(t *testing.T) {
 	for _, op := range []string{filterAdd.Name, "RegSetValueExW(Journal)"} {
 		err := winError(op, windows.ERROR_ACCESS_DENIED)

@@ -173,10 +173,24 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 		out[nativeRoute{Link: r.InterfaceLuid, Dst: dst.Masked(), Gateway: gw}] = observedRoute{
 			metric:        r.Metric,
 			marked:        r.Protocol == windows.MIB_IPPROTO_NETMGMT && r.Metric == marker-1,
-			localDelivery: r.Protocol == windows.MIB_IPPROTO_LOCAL && (dst.Bits() == dst.Addr().BitLen() || dst.Addr().IsLoopback() || dst.Addr().IsMulticast()) && !owned[nativeRoute{Link: r.InterfaceLuid, Dst: dst}],
+			localDelivery: deliversLocally(&r, dst) && !owned[nativeRoute{Link: r.InterfaceLuid, Dst: dst}],
 		}
 	}
 	return out, nil
+}
+
+// deliversLocally reports whether the host stack added r for its own
+// addresses. Windows 7 reports these entries as NETMGMT: the host and broadcast
+// ones are loopback entries there, and the multicast ranges are well known.
+func deliversLocally(r *windows.MibIpForwardRow2, dst netip.Prefix) bool {
+	switch {
+	case dst.Addr().IsLoopback():
+		return true
+	case dst.Addr().IsMulticast():
+		return r.Protocol == windows.MIB_IPPROTO_LOCAL || r.Origin == windows.NlroWellKnown
+	default:
+		return dst.Bits() == dst.Addr().BitLen() && (r.Protocol == windows.MIB_IPPROTO_LOCAL || r.Loopback != 0)
+	}
 }
 
 func lastAddr(p netip.Prefix) netip.Addr {
