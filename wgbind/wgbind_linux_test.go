@@ -228,7 +228,7 @@ func TestGSOFallback(t *testing.T) {
 	s.gso.Store(true)
 	bufs := [][]byte{{1}, {2}, {3, 3}, {4, 4}}
 	for range 2 {
-		if err := s.send(bufs, netip.AddrPortFrom(loopback, 1)); err != nil {
+		if err := s.send(bufs, &Endpoint{local: loopback, dst: netip.AddrPortFrom(loopback, 1)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -244,12 +244,12 @@ func TestGSOLimits(t *testing.T) {
 	}
 	b := sendPool.Get().(*sendBatch)
 	defer sendPool.Put(b)
-	msgs := b.pack(bufs, 65507, true)
+	msgs := b.pack(bufs, 65507, true, netip.Addr{})
 	if len(msgs) != 2 || len(msgs[0].Buffers) != 64 || len(msgs[1].Buffers) != 64 {
 		t.Fatalf("segment limit: %d messages", len(msgs))
 	}
 	clear(msgs)
-	msgs = b.pack([][]byte{make([]byte, 32754), make([]byte, 32754), {1}, {2}}, 65507, true)
+	msgs = b.pack([][]byte{make([]byte, 32754), make([]byte, 32754), {1}, {2}}, 65507, true, netip.Addr{})
 	if len(msgs) != 3 || len(msgs[0].Buffers) != 1 || len(msgs[1].Buffers) != 2 || len(msgs[2].Buffers) != 1 {
 		t.Fatalf("length limit and short tail: %d messages", len(msgs))
 	}

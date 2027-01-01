@@ -1,3 +1,5 @@
+github.com/djylb/holepunch v0.0.0-20270101033743-26eab63bf728 h1:zFWv/XbClnHKtSBDcFR6+LntrnI/sWlPKWFe3NzQ5cs=
+github.com/djylb/holepunch v0.0.0-20270101033743-26eab63bf728/go.mod h1:vRQ0fXP+o3r9QVBN3DopqW+LLAcrm3EbWuPbSsc88mY=
 github.com/djylb/lifecycle v0.0.0-20261226214225-b50d6c164721 h1:K1bKzimFRU6poYWZF6Vqh5KsND7B0n/nppZ9/VBqI9U=
 github.com/djylb/lifecycle v0.0.0-20261226214225-b50d6c164721/go.mod h1:wNqR12e2VROb+pRVNJUsL3xUxg24/r0xblyHpfpmHW0=
 github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86 h1:mAO5vl01VXw8CMucDzH9XS8yR5947WOMtmuVL46XFqU=

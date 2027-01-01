@@ -16,7 +16,7 @@ func listenUDP(network, address string) (net.PacketConn, error) {
 }
 
 func TestNewRejectsAddresses(t *testing.T) {
-	for _, a := range []netip.Addr{{}, netip.IPv4Unspecified(), netip.MustParseAddr("224.0.0.1"), netip.MustParseAddr("::ffff:127.0.0.1")} {
+	for _, a := range []netip.Addr{{}, netip.MustParseAddr("224.0.0.1"), netip.MustParseAddr("::ffff:127.0.0.1")} {
 		if _, err := New(listenUDP, a); !errors.Is(err, ErrAddress) {
 			t.Errorf("New(%v) = %v", a, err)
 		}

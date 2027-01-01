@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"github.com/djylb/holepunch/udpsock"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
@@ -55,8 +56,7 @@ func newSocket(s packetSocket) socket {
 	} else {
 		b.pc = ipv6.NewPacketConn(udp)
 	}
-	// Only enable GRO when we can query its state. No IP_PKTINFO is
-	// needed: the socket itself selects the one permitted source.
+	// Only enable GRO when we can query its state.
 	if err := raw.Control(func(fd uintptr) {
 		_, err := unix.GetsockoptInt(int(fd), unix.SOL_UDP, unix.UDP_SEGMENT)
 		b.gso.Store(err == nil)
@@ -95,10 +95,14 @@ type sendBatch struct {
 	addr    net.UDPAddr
 	ip      [net.IPv6len]byte
 	msgs    [defaultBatchSize]ipv4.Message
-	control [defaultBatchSize][unix.SizeofCmsghdr + 8]byte
+	control [defaultBatchSize][unix.SizeofCmsghdr + 8 + udpsock.ControlSize]byte
 }
 
-// Only the uint16 segment size changes between sends.
+// segmentSpace is the room of a UDP_SEGMENT control message. That of the
+// source address follows it.
+var segmentSpace = unix.CmsgSpace(2)
+
+// Only the uint16 segment size changes between sends, and what follows it.
 var sendPool = sync.Pool{New: func() any {
 	b := new(sendBatch)
 	h := unix.Cmsghdr{Level: unix.SOL_UDP, Type: unix.UDP_SEGMENT}
@@ -112,7 +116,8 @@ var sendPool = sync.Pool{New: func() any {
 	return b
 }}
 
-func (s *batchSocket) send(bufs [][]byte, dst netip.AddrPort) error {
+func (s *batchSocket) send(bufs [][]byte, e *Endpoint) error {
+	dst, src := e.dst, e.source()
 	b := sendPool.Get().(*sendBatch)
 	defer sendPool.Put(b)
 	b.ip = dst.Addr().As16()
@@ -123,21 +128,29 @@ func (s *batchSocket) send(bufs [][]byte, dst netip.AddrPort) error {
 		limit -= 20 // IPv4 total length also includes the IP header
 	}
 	for len(bufs) > 0 {
-		msgs := b.pack(bufs, limit, s.gso.Load())
+		msgs := b.pack(bufs, limit, s.gso.Load(), src)
 		sent, err := s.pc.WriteBatch(msgs, 0)
 		// sendmmsg can accept a prefix. Never replay that prefix, even
 		// if the next GSO message fails. On syscall error n can be -1.
 		for i := range sent {
 			bufs = bufs[len(msgs[i].Buffers):]
 		}
-		gsoFailed := err != nil && sent < len(msgs) && len(msgs[max(sent, 0)].Buffers) > 1
+		segmented := err != nil && sent < len(msgs) && len(msgs[max(sent, 0)].Buffers) > 1
 		clear(msgs)
-		if gsoFailed && (errors.Is(err, unix.EIO) || errors.Is(err, unix.EINVAL) ||
-			errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)) {
+		switch {
+		case err == nil:
+		case segmented && (errors.Is(err, unix.EIO) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.EMSGSIZE)):
 			s.gso.Store(false)
 			continue
-		}
-		if err != nil {
+		case src.IsValid():
+			// The host may have lost that address (EINVAL for one).
+			e.ClearSrc()
+			src = netip.Addr{}
+			continue
+		case segmented && errors.Is(err, unix.EINVAL):
+			s.gso.Store(false)
+			continue
+		default:
 			return err
 		}
 		if sent == 0 {
@@ -151,7 +164,8 @@ func (s *batchSocket) send(bufs [][]byte, dst netip.AddrPort) error {
 // 64 consecutive datagrams (UDP_MAX_SEGMENTS), with equal lengths except
 // for an optional shorter last datagram. Stay within 65535 bytes including
 // the applicable headers. Scatter/gather leaves caller buffers untouched.
-func (b *sendBatch) pack(bufs [][]byte, limit int, gso bool) []ipv4.Message {
+// A valid src is named as the source of each message.
+func (b *sendBatch) pack(bufs [][]byte, limit int, gso bool, src netip.Addr) []ipv4.Message {
 	n := 0
 	for len(bufs) > 0 && n < len(b.msgs) {
 		size := len(bufs[0])
@@ -170,9 +184,13 @@ func (b *sendBatch) pack(bufs [][]byte, limit int, gso bool) []ipv4.Message {
 		}
 		m := &b.msgs[n]
 		m.Addr, m.Buffers = &b.addr, bufs[:count:count]
+		control := b.control[n][segmentSpace:segmentSpace]
 		if count > 1 {
-			m.OOB = b.control[n][:unix.CmsgSpace(2)]
-			binary.NativeEndian.PutUint16(m.OOB[unix.CmsgLen(0):], uint16(size))
+			control = b.control[n][:segmentSpace]
+			binary.NativeEndian.PutUint16(control[unix.CmsgLen(0):], uint16(size))
+		}
+		if control = udpsock.AppendSrcAddr(control, src); len(control) != 0 {
+			m.OOB = control
 		}
 		bufs = bufs[count:]
 		n++
@@ -213,8 +231,10 @@ func (s *batchSocket) receive(packets [][]byte, sizes []int, eps []conn.Endpoint
 	for i := range msgs {
 		r.bufs[i] = packets[i]
 		msgs[i].Buffers = r.bufs[i : i+1 : i+1]
-		if s.gro {
+		if s.gro || s.reports {
 			msgs[i].OOB = r.control[i][:]
+		}
+		if s.gro {
 			if len(packets[i]) < maxPayload {
 				a := &r.saved[i]
 				if cap(a.data) < maxPayload {
@@ -231,12 +251,15 @@ func (s *batchSocket) receive(packets [][]byte, sizes []int, eps []conn.Endpoint
 	direct := n
 	for i := range n {
 		m := &msgs[i]
-		ap := m.Addr.(*net.UDPAddr).AddrPort()
-		dst := netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()) // as ParseEndpoint
-		// Endpoints escape to WireGuard and must stay immutable across
-		// reads. Adjacent packets from the same peer can share one.
-		if r.last == nil || r.last.dst != dst {
-			r.last = &Endpoint{src: s.local, dst: dst}
+		// Endpoints escape to WireGuard, which may clear their source.
+		// Adjacent packets on the same path can share one until then.
+		dst := unmapped(m.Addr.(*net.UDPAddr).AddrPort())
+		var src netip.Addr
+		if s.reports {
+			src, _ = udpsock.DstAddr(m.OOB[:m.NN])
+		}
+		if r.last == nil || r.last.dst != dst || r.last.source() != src {
+			r.last = &Endpoint{local: s.local, src: src, dst: dst}
 		}
 		segment, err := groSize(m.OOB[:m.NN])
 		if err != nil {

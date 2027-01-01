@@ -85,7 +85,7 @@ Give every socket that carries the tunnel the control of `routedrv.BindSocket`. 
 | an address on a LAN from DHCP or SLAAC | [`lanlease`](https://pkg.go.dev/github.com/djylb/tunx/lanlease) | all |
 | to hand addresses to the other end of a tunnel | [`linkbinding`](https://pkg.go.dev/github.com/djylb/tunx/linkbinding) | all |
 | to read and build Ethernet, IP, ARP and DHCP packets | [`pkt`](https://pkg.go.dev/github.com/djylb/tunx/pkt) | all |
-| WireGuard on one local address | [`wgbind`](https://pkg.go.dev/github.com/djylb/tunx/wgbind) | all |
+| WireGuard on one local address, or on all of them | [`wgbind`](https://pkg.go.dev/github.com/djylb/tunx/wgbind) | all |
 | to write a driver of your own | [`ifplan`](https://pkg.go.dev/github.com/djylb/tunx/ifplan) | all |
 | TCP and UDP without a device or privileges | [`netstack`](netstack/README.md), a module of its own | all |
 

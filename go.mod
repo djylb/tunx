@@ -3,6 +3,7 @@ module github.com/djylb/tunx
 go 1.27
 
 require (
+	github.com/djylb/holepunch v0.0.0-20270101033743-26eab63bf728
 	github.com/djylb/lifecycle v0.0.0-20261226214225-b50d6c164721
 	github.com/djylb/timeshim v0.0.0-20261226205645-6311094b8b86
 	github.com/godbus/dbus/v5 v5.2.4
