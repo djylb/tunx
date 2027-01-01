@@ -70,3 +70,24 @@ func TestCombinedUpdate(t *testing.T) {
 		}
 	}
 }
+
+func TestPolicyListeners(t *testing.T) {
+	a, b := tunx.Listener{Addr: netip.MustParseAddrPort("192.0.2.1:7000")}, tunx.Listener{Addr: netip.MustParseAddrPort("[::]:7000"), UDP: true}
+	var s State
+	var closed []tunx.Listener
+	var fault error
+	calls := 0
+	ops := Ops{Listen: func(c []tunx.Listener) error { calls++; closed = c; return fault }}
+	for _, step := range []struct {
+		next, closed []tunx.Listener
+		calls        int
+	}{{[]tunx.Listener{a, b}, nil, 1}, {[]tunx.Listener{a, b}, nil, 1}, {[]tunx.Listener{b}, []tunx.Listener{a}, 2}, {nil, []tunx.Listener{b}, 3}} {
+		if err := s.Update(tunx.RoutePolicy{Listeners: step.next}, ops); err != nil || calls != step.calls || !slices.Equal(closed, step.closed) || !slices.Equal(s.Listeners, step.next) {
+			t.Fatal(step, s.Listeners, closed, calls, err)
+		}
+	}
+	fault = errors.New("refused")
+	if err := s.Update(tunx.RoutePolicy{Listeners: []tunx.Listener{a}}, ops); !errors.Is(err, fault) || s.Listeners != nil {
+		t.Fatal("kept a refused change", s.Listeners, err)
+	}
+}

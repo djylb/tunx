@@ -371,3 +371,7 @@ func privileged() (tunx.Lack, string) {
 	}
 	return tunx.LackNone, ""
 }
+
+// hangUp has nothing to end: the filters are about connections of the host to
+// others, and replies pass.
+func hangUp([]tunx.Listener) error { return nil }

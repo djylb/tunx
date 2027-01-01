@@ -151,7 +151,7 @@ func BindSocket(c tunx.RouteConfig, network string, uplink int, conn syscall.Raw
 // original configuration. It also works before opening a router. Keep the
 // claim and guard open and repeat an interrupted change to finish it.
 //
-// next replaces the whole policy: a nil peer list removes all peers. Invalid
+// next replaces the whole policy: a nil list removes all peers or listeners. Invalid
 // settings fail before any change. When TunnelLocal changes, other traffic
 // of the host is blocked for a moment, also without a guard, so expect
 // unrelated connections to pause. If that is interrupted, the error says
@@ -176,6 +176,6 @@ func TransportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
 
 func sameConfig(a, b tunx.RouteConfig) bool {
 	return a.Table == b.Table && a.BlockTable == b.BlockTable && a.PriorityBase == b.PriorityBase && a.OwnerTables == b.OwnerTables &&
-		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) &&
+		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) && slices.Equal(a.Listeners, b.Listeners) &&
 		reflect.ValueOf(a.Report) == reflect.ValueOf(b.Report) //nolint:govet // reflectvaluecompare: compare callback identity, including closure data.
 }

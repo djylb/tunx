@@ -223,7 +223,20 @@ func (p *policy) updatePolicy(next tunx.RoutePolicy) error {
 			return nil
 		},
 		Finish: p.finish,
+		Listen: p.listen,
 	})
+}
+
+func (p *policy) listen(closed []tunx.Listener) error {
+	if g := p.guard; g != nil {
+		if err := g.install(g.block); err != nil {
+			return err
+		}
+	}
+	if len(closed) == 0 {
+		return nil
+	}
+	return p.ops.hangUp(closed)
 }
 
 // Native kill switches already deny physical LAN traffic in both modes.

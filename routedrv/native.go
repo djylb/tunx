@@ -59,6 +59,7 @@ type nativeOps struct {
 	metric         func(*policy, uint64, bool, bool) error
 	replace        func(*firewall, *policy, []netip.AddrPort, bool) error
 	closeGuard     func(*firewall, *policy) error
+	hangUp         func([]tunx.Listener) error
 	scopedDefaults bool
 }
 
@@ -100,7 +101,7 @@ func openPolicy(c tunx.RouteConfig) (*policy, error) {
 	p := &policy{cfg: c, live: routepolicy.State{RoutePolicy: c.RoutePolicy}, store: store, writeJournal: store.write, links: make(map[uint64]*nativeRouter)}
 	p.ops = nativeOps{
 		replace: (*firewall).replace, closeGuard: (*firewall).close,
-		read: readTable, change: changeRoute, linkID: interfaceID,
+		read: readTable, change: changeRoute, linkID: interfaceID, hangUp: hangUp,
 		metric: (*policy).setMetric, scopedDefaults: runtime.GOOS == "darwin",
 	}
 	if err = p.load(); err != nil {

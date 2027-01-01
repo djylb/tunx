@@ -196,7 +196,7 @@ func TestSteerWithGuard(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if rest := f.rest(guard, steer); rest != "" != block || block && rest != guard {
+		if rest := f.rest(p, guard, steer); rest != "" != block || block && rest != guard {
 			t.Fatalf("left by a guard with block %v:\n%s", block, rest)
 		}
 		if open := strings.Contains(rules, "pass out on bridge9 inet from any to 192.0.2.0/24 no state tag tunx_0\n"); open != block {

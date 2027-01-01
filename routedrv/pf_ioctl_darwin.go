@@ -11,6 +11,8 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/djylb/tunx"
 )
 
 // The 64-bit Darwin net/pfvar.h ABI. Use the same requests as pfctl for
@@ -245,6 +247,39 @@ func disconnectPFStates(p *policy, peers []netip.AddrPort, block bool) error {
 		}
 		return nil
 	})
+}
+
+// hangUp ends the connections that came in to listeners.
+func hangUp(listeners []tunx.Listener) error {
+	return killStates(func(state []byte) []pfKill {
+		if kill, ok := inboundKill(listeners, state); ok {
+			return []pfKill{kill}
+		}
+		return nil
+	})
+}
+
+func inboundKill(listeners []tunx.Listener, state []byte) (pfKill, bool) {
+	if state[pfDirection] == pfOut {
+		return pfKill{}, false
+	}
+	near, far := state[pfLAN:pfLAN+24], state[pfExternalLAN:pfExternalLAN+24]
+	size := 16
+	if state[pfFamily] == unix.AF_INET {
+		size = 4
+	}
+	local, _ := netip.AddrFromSlice(near[:size])
+	at := netip.AddrPortFrom(local, binary.BigEndian.Uint16(near[16:]))
+	for _, l := range listeners {
+		proto, a := byte(unix.IPPROTO_TCP), l.Addr.Addr()
+		if l.UDP {
+			proto = unix.IPPROTO_UDP
+		}
+		if state[pfProtocol] == proto && (l.Addr == at || a.IsUnspecified() && l.Addr.Port() == at.Port() && (a.Is6() || local.Is4())) {
+			return killOf(state, far, near), true
+		}
+	}
+	return pfKill{}, false
 }
 
 func killStates(choose func(state []byte) []pfKill) error {

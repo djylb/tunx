@@ -375,14 +375,37 @@ func (f *firewall) render(p *policy) (string, []steerRule, error) {
 		return steerText(steer), steer, nil
 	}
 	guard, err := pfRules(p, f.guard.peers, f.guard.block)
-	return steerText(steer) + guard, steer, err
+	return steerText(steer) + f.listenText(p) + guard, steer, err
+}
+
+// listenText admits connections to the listeners by state: the replies never
+// reach the rules, and nothing else of the listener passes them. The rules of
+// the host come later and still decide whether the connection may come in.
+func (f *firewall) listenText(p *policy) string {
+	if f.guard == nil || !f.guard.block {
+		return ""
+	}
+	var b strings.Builder
+	for _, l := range p.live.Listeners {
+		family, to, proto, flags := "", "any", "tcp", " flags S/SA"
+		if a := l.Addr.Addr(); !a.IsUnspecified() {
+			family, to = pfFamilyName(netip.PrefixFrom(a, a.BitLen()))+" ", a.String()
+		} else if a.Is4() {
+			family = "inet "
+		}
+		if l.UDP {
+			proto, flags = "udp", ""
+		}
+		_, _ = fmt.Fprintf(&b, "pass in %sproto %s from any to %s port = %d%s keep state\n", family, proto, to, l.Addr.Port(), flags)
+	}
+	return b.String()
 }
 
 // rest is what stays of the rules when the process ends without closing.
-func (f *firewall) rest(rules string, steer []steerRule) string {
+func (f *firewall) rest(p *policy, rules string, steer []steerRule) string {
 	rest := steerText(retained(steer))
 	if f.guard != nil && f.guard.block {
-		rest += strings.TrimPrefix(rules, steerText(steer))
+		rest += strings.TrimPrefix(rules, steerText(steer)+f.listenText(p))
 	}
 	return rest
 }
@@ -436,7 +459,7 @@ func (f *firewall) apply(p *policy) error {
 	}
 	// Written ahead: what was steered until now, and what will be.
 	old := p.log.Firewall
-	rest := f.rest(rules, steer)
+	rest := f.rest(p, rules, steer)
 	if rest != old.Rest || !slices.Equal(steer, old.Steer) {
 		p.log.Firewall.Steer, p.log.Firewall.Rest = slices.Concat(old.Steer, steer), rest
 		p.log.Firewall.Block = f.guard != nil && f.guard.block

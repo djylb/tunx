@@ -22,12 +22,18 @@ type Ops struct {
 	Routes  func() error
 	Permit  func([]netip.AddrPort) error
 	Finish  func() error
+	// Listen puts the listeners of State into force, without those in closed.
+	// Nil where replies need no permission.
+	Listen func(closed []tunx.Listener) error
 }
 
 // Update holds the stricter guard across both families and all routers.
 // A retry must reconcile even if the desired plan already matches.
 func (s *State) Update(next tunx.RoutePolicy, ops Ops) error {
 	if err := next.Validate(); err != nil {
+		return err
+	}
+	if err := s.listen(next.Listeners, ops); err != nil {
 		return err
 	}
 	local := s.Pending || s.TunnelLocal != next.TunnelLocal
@@ -60,6 +66,23 @@ func (s *State) Update(next tunx.RoutePolicy, ops Ops) error {
 		return secureAfterFailure(ops, err)
 	}
 	return fmt.Errorf("tunx: policy change incomplete, strict guard retained: %w", err)
+}
+
+func (s *State) listen(next []tunx.Listener, ops Ops) error {
+	old := s.Listeners
+	if slices.Equal(old, next) {
+		return nil
+	}
+	s.Listeners = slices.Clone(next)
+	if ops.Listen == nil {
+		return nil
+	}
+	closed := slices.DeleteFunc(slices.Clone(old), func(l tunx.Listener) bool { return slices.Contains(next, l) })
+	if err := ops.Listen(closed); err != nil {
+		s.Listeners = old
+		return err
+	}
+	return nil
 }
 
 // Either guard operation can fail after a partial commit. Compensate

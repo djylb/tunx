@@ -510,13 +510,32 @@ type RoutePolicy struct {
 	// routedrv.BindSocket stay out of the tunnel meanwhile: they fail, while an
 	// unbound one would enter it.
 	TransportPeers []netip.AddrPort
+	// Listeners are the sockets of this process on which peers that are not
+	// known yet may connect. While the exit guard blocks, macOS answers a peer
+	// only within a connection that came in to one of them: what such a socket
+	// sends first stays blocked. A listener that is taken off the list loses
+	// its connections. The guards of Linux and Windows let replies through
+	// without this.
+	Listeners []Listener
 }
 
-// Validate checks transport endpoints before an update.
+// Listener is a listening socket. An unspecified IPv6 address stands for both
+// families.
+type Listener struct {
+	Addr netip.AddrPort
+	UDP  bool
+}
+
+// Validate checks the endpoints before an update.
 func (c RoutePolicy) Validate() error {
 	for _, peer := range c.TransportPeers {
 		if !peer.IsValid() || peer.Port() == 0 || peer.Addr().IsUnspecified() || peer.Addr().IsMulticast() || peer.Addr().Zone() != "" || peer.Addr().Is4In6() {
 			return fmt.Errorf("tunx: invalid transport peer %v", peer)
+		}
+	}
+	for _, l := range c.Listeners {
+		if a := l.Addr; !a.IsValid() || a.Port() == 0 || a.Addr().IsMulticast() || a.Addr().Zone() != "" || a.Addr().Is4In6() {
+			return fmt.Errorf("tunx: invalid listener %v", a)
 		}
 	}
 	return nil

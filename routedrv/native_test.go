@@ -1180,6 +1180,24 @@ func TestNativeKeptBlock(t *testing.T) {
 			t.Fatal(*closed, err)
 		}
 	}
+	// Peers of this claim pass the block before the guard opens, and stay when
+	// the claim ends without one.
+	moved := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.9:443")}
+	kept, _, _, _ := open(t, true, true)
+	var admitted []netip.AddrPort
+	kept.ops.replace = func(_ *firewall, _ *policy, peers []netip.AddrPort, block bool) error {
+		if !block {
+			t.Error("opened the block")
+		}
+		admitted = peers
+		return nil
+	}
+	if err := kept.updatePolicy(tunx.RoutePolicy{TransportPeers: moved}); err != nil || !slices.Equal(admitted, moved) {
+		t.Fatal(admitted, err)
+	}
+	if _, err := kept.sweep(kept.guard.held); err != nil || !kept.log.Anchor || !slices.Equal(admitted, moved) {
+		t.Fatal("the release changed the block", err)
+	}
 	// A guard that cannot open leaves the block.
 	p, _, _, closed := open(t, true, true)
 	p.ops.replace = func(*firewall, *policy, []netip.AddrPort, bool) error { return io.ErrUnexpectedEOF }
