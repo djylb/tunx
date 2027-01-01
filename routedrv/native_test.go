@@ -290,6 +290,13 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativePolicyLifecycle$", "-test.timeout=25s")
 	witness := filepath.Join(t.TempDir(), "crashed-guard.json")
+	// The child leaves its block behind. Should this test end before its own
+	// recovery, the host would stay without a network.
+	t.Cleanup(func() {
+		if _, e := Recover(cfg); e != nil {
+			t.Error(e)
+		}
+	})
 	cmd.Env = append(os.Environ(), "TUNX_CRASH_INTERFACE="+name, "TUNX_CRASH_WITNESS="+witness)
 	output, err := cmd.CombinedOutput()
 	var exit *exec.ExitError

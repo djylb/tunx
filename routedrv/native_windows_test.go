@@ -256,7 +256,7 @@ func readCrashGuard(t *testing.T, path string) func() {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := new(nativeGuard)
+	g := &nativeGuard{p: new(policy)}
 	if err = json.Unmarshal(data, &g.p.firewall.ids); err != nil {
 		t.Fatal(err)
 	}
