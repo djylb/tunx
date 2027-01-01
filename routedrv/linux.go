@@ -85,7 +85,7 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 	}, nil
 }
 
-func claim(c tunx.RouteConfig) (func(), Swept, error) {
+func claim(c tunx.RouteConfig, keep bool) (func(), Swept, error) {
 	if err := c.Validate(); err != nil {
 		return nil, Swept{}, err
 	}
@@ -97,21 +97,46 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 	if err != nil {
 		return nil, Swept{}, err
 	}
-	rules, routes, err := rtnl.Sweep(c)
+	swept, held, err := sweep(c, keep)
 	if err != nil {
 		release()
-		return nil, Swept{Rules: rules, Routes: routes}, err
+		return nil, swept, err
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
+	policy := rtnl.NewRules(c)
+	if held {
+		if err = policy.Hold(); err != nil {
+			release()
+			return nil, swept, err
+		}
+	}
 	linuxClaims.Lock()
-	linuxClaims.policies[id] = linuxPolicy{cfg: c, rules: rtnl.NewRules(c)}
+	linuxClaims.policies[id] = linuxPolicy{cfg: c, rules: policy}
 	linuxClaims.Unlock()
 	return sync.OnceFunc(func() {
 		linuxClaims.Lock()
 		defer linuxClaims.Unlock()
 		delete(linuxClaims.policies, id)
+		policy.Leave()
 		release()
-	}), Swept{Rules: rules, Routes: routes}, nil
+	}), swept, nil
+}
+
+// sweep reports whether it kept a block that is in force.
+func sweep(c tunx.RouteConfig, keep bool) (Swept, bool, error) {
+	held := false
+	if keep {
+		var err error
+		if held, err = rtnl.Blocks(c); err != nil {
+			return Swept{}, false, err
+		}
+	}
+	remove := rtnl.Sweep
+	if held {
+		remove = rtnl.SweepKeepingBlock
+	}
+	rules, routes, err := remove(c)
+	return Swept{Rules: rules, Routes: routes}, held, err
 }
 
 func recoverWithin(c tunx.RouteConfig, tables tunx.TableRange) (Swept, error) {
@@ -146,4 +171,15 @@ func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, nil }
 
-func recoverFailOpen(c tunx.RouteConfig) error { return c.Validate() }
+func recoverFailOpen(c tunx.RouteConfig) (Swept, error) {
+	if err := c.Validate(); err != nil {
+		return Swept{}, err
+	}
+	release, err := rtnl.Claim(c)
+	if err != nil {
+		return Swept{}, err
+	}
+	defer release()
+	swept, _, err := sweep(c, true)
+	return swept, err
+}

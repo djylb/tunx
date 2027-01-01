@@ -87,18 +87,14 @@ func supported() (bool, string) { return true, "" }
 
 func recoverWithin(c tunx.RouteConfig, _ tunx.TableRange) (Swept, error) { return Recover(c) }
 
-func claim(c tunx.RouteConfig) (func(), Swept, error) {
+// openPolicy locks the policy and reads what its last owner wrote down.
+func openPolicy(c tunx.RouteConfig) (*policy, error) {
 	if err := c.Validate(); err != nil {
-		return nil, Swept{}, err
-	}
-	claims.Lock()
-	defer claims.Unlock()
-	if claims.active[c.PriorityBase] != nil {
-		return nil, Swept{}, fs.ErrExist
+		return nil, err
 	}
 	store, err := lockPolicy(c.PriorityBase)
 	if err != nil {
-		return nil, Swept{}, err
+		return nil, err
 	}
 	c.TransportPeers = slices.Clone(c.TransportPeers)
 	p := &policy{cfg: c, live: routepolicy.State{RoutePolicy: c.RoutePolicy}, store: store, writeJournal: store.write, links: make(map[uint64]*nativeRouter)}
@@ -107,7 +103,24 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 		read: readTable, change: changeRoute, linkID: interfaceID,
 		metric: (*policy).setMetric, scopedDefaults: runtime.GOOS == "darwin",
 	}
-	swept, err := p.recover()
+	if err = p.load(); err != nil {
+		return nil, errors.Join(err, store.close())
+	}
+	return p, nil
+}
+
+func claim(c tunx.RouteConfig, keep bool) (func(), Swept, error) {
+	claims.Lock()
+	defer claims.Unlock()
+	if claims.active[c.PriorityBase] != nil {
+		return nil, Swept{}, fs.ErrExist
+	}
+	p, err := openPolicy(c)
+	if err != nil {
+		return nil, Swept{}, err
+	}
+	store := p.store
+	swept, err := p.takeOver(keep)
 	if err != nil {
 		return nil, swept, errors.Join(err, store.close())
 	}
@@ -122,7 +135,7 @@ func claim(c tunx.RouteConfig) (func(), Swept, error) {
 		for _, r := range p.links {
 			r.finish()
 		}
-		_, cleanupErr := p.sweep()
+		_, cleanupErr := p.sweep(p.guard != nil && p.guard.held)
 		if p.guard != nil {
 			p.guard.closed = true
 			p.guard = nil
@@ -146,23 +159,48 @@ func (p *policy) save() error {
 	return p.writeJournal(b)
 }
 
-func (p *policy) recover() (Swept, error) {
-	var swept Swept
+func (p *policy) load() error {
 	b, err := p.store.read()
 	if errors.Is(err, fs.ErrNotExist) {
 		p.log.Table = p.cfg.Table
-		return swept, nil
+		return nil
 	}
 	if err != nil {
-		return swept, err
+		return err
 	}
-	if err = json.Unmarshal(b, &p.log); err != nil {
-		return swept, err
-	}
-	return p.sweep()
+	return json.Unmarshal(b, &p.log)
 }
 
-func (p *policy) sweep() (Swept, error) {
+// takeOver clears what the last owner left. A kept block is renewed in one
+// step, without the devices and peers of that owner, and is in force until the
+// first guard of this claim takes its place.
+func (p *policy) takeOver(keep bool) (Swept, error) {
+	keep = keep && p.log.Anchor && p.log.Firewall.Block
+	if keep {
+		p.firewall.adopt(p)
+		p.guard = &nativeGuard{p: p, block: true, held: true}
+		if err := p.guard.install(true); err != nil {
+			return Swept{}, err
+		}
+	}
+	return p.sweep(keep)
+}
+
+func recoverFailOpen(c tunx.RouteConfig) (Swept, error) {
+	p, err := openPolicy(c)
+	if err != nil {
+		return Swept{}, err
+	}
+	// The hosts behind this one wait for the way back: it goes first.
+	if err = p.failOpen(); err != nil {
+		return Swept{}, errors.Join(err, p.store.close())
+	}
+	swept, err := p.sweep(p.log.Firewall.remains())
+	return swept, errors.Join(err, p.store.close())
+}
+
+// sweep removes everything, except the rules of a block to keep.
+func (p *policy) sweep(keep bool) (Swept, error) {
 	var swept Swept
 	// Keep the guard in force until the routes and interface metrics are back.
 	rows := slices.Clone(p.log.Routes)
@@ -181,7 +219,7 @@ func (p *policy) sweep() (Swept, error) {
 	if err := errors.Join(errs...); err != nil {
 		return swept, err
 	}
-	if p.log.Anchor {
+	if p.log.Anchor && !keep {
 		count, e := flushAnchor(p)
 		if e != nil {
 			return swept, e
@@ -653,6 +691,7 @@ func (r *nativeRouter) finish() {
 type nativeGuard struct {
 	p                        *policy
 	block, closed, temporary bool
+	held                     bool // the block of an earlier owner
 }
 
 func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
@@ -665,21 +704,36 @@ func guard(c tunx.RouteConfig) (tunx.GuardFunc, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.Lock()
-		defer p.Unlock()
-		if p.released {
-			return nil, net.ErrClosed
+		g, err := p.openGuard(block)
+		if err != nil {
+			return nil, err
 		}
-		if p.guard != nil {
-			return nil, fs.ErrExist
-		}
-		g := &nativeGuard{p: p}
-		if err = g.install(block); err != nil {
-			return nil, errors.Join(err, p.ops.closeGuard(&p.firewall, p))
-		}
-		p.guard = g
 		return g, nil
 	}, nil
+}
+
+func (p *policy) openGuard(block bool) (*nativeGuard, error) {
+	p.Lock()
+	defer p.Unlock()
+	if p.released {
+		return nil, net.ErrClosed
+	}
+	if g := p.guard; g != nil {
+		if !g.held {
+			return nil, fs.ErrExist
+		}
+		if err := g.install(block); err != nil {
+			return nil, err // it still blocks
+		}
+		g.held = false
+		return g, nil
+	}
+	g := &nativeGuard{p: p}
+	if err := g.install(block); err != nil {
+		return nil, errors.Join(err, p.ops.closeGuard(&p.firewall, p))
+	}
+	p.guard = g
+	return g, nil
 }
 
 func (g *nativeGuard) install(block bool) error {

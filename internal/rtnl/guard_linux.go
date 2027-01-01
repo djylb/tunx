@@ -50,17 +50,30 @@ type Guard struct {
 	rules  []ruleKey
 	cfg    tunx.RouteConfig
 	block  uint32
+	held   bool // the block of an earlier claim
 }
 
-// OpenGuard installs DNS capture and optionally the kill switch under the
-// current claim. It reports subsequent repairs through c.Report.
-func (rs *Rules) OpenGuard(block bool) (*Guard, error) {
-	rs.mu.Lock()
-	defer rs.mu.Unlock()
-	if rs.guard != nil {
-		return nil, fs.ErrExist
-	}
+// Hold goes on with the block that an earlier claim left, until OpenGuard
+// takes it over.
+func (rs *Rules) Hold() error {
 	c := rs.cfg
+	g, err := rs.newGuard()
+	if err != nil {
+		return err
+	}
+	g.rules, g.block, g.held = slices.Concat(dnsRules(c), blockRules(c)), c.BlockTable, true
+	rs.mu.Lock()
+	rs.guard = g
+	rs.mu.Unlock()
+	g.watch()
+	// Part of it can be missing. A failure leaves the rest in force.
+	if _, err = g.check(); err != nil {
+		rs.Leave()
+	}
+	return err
+}
+
+func (rs *Rules) newGuard() (*Guard, error) {
 	fd, err := socket()
 	if err != nil {
 		return nil, err
@@ -70,9 +83,57 @@ func (rs *Rules) OpenGuard(block bool) (*Guard, error) {
 		_ = unix.Close(fd)
 		return nil, err
 	}
-	g := &Guard{shared: rs, fd: fd, w: w, cfg: c}
+	return &Guard{shared: rs, fd: fd, w: w, cfg: rs.cfg}, nil
+}
+
+func (g *Guard) watch() {
+	ctx, stop := context.WithCancel(context.Background())
+	g.stop, g.ended = stop, make(chan struct{})
+	go func() {
+		defer close(g.ended)
+		g.w.run(ctx, guardKept{g, g.cfg.Report})
+	}()
+}
+
+// Leave ends the watch of a block that no guard took over. Its rules and
+// routes stay.
+func (rs *Rules) Leave() {
+	rs.mu.Lock()
+	g := rs.guard
+	if g == nil || !g.held {
+		rs.mu.Unlock()
+		return
+	}
+	rs.guard = nil
+	rs.mu.Unlock()
+	g.stop()
+	<-g.ended
+	_, _ = g.w.close(), unix.Close(g.fd)
+	g.fd = 0
+}
+
+// OpenGuard installs DNS capture and optionally the kill switch under the
+// current claim. It reports subsequent repairs through c.Report.
+func (rs *Rules) OpenGuard(block bool) (*Guard, error) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	if g := rs.guard; g != nil {
+		if !g.held {
+			return nil, fs.ErrExist
+		}
+		if err := g.setBlockLocked(block); err != nil {
+			return nil, err // it still blocks
+		}
+		g.held = false
+		return g, nil
+	}
+	c := rs.cfg
+	g, err := rs.newGuard()
+	if err != nil {
+		return nil, err
+	}
 	for _, r := range dnsRules(c) {
-		if err := r.request(fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
+		if err := r.request(g.fd, unix.RTM_NEWRULE); err != nil && !errors.Is(err, unix.EEXIST) {
 			return nil, errors.Join(err, g.closeLocked())
 		}
 		g.rules = append(g.rules, r)
@@ -82,12 +143,7 @@ func (rs *Rules) OpenGuard(block bool) (*Guard, error) {
 			return nil, errors.Join(err, g.closeLocked())
 		}
 	}
-	ctx, stop := context.WithCancel(context.Background())
-	g.stop, g.ended = stop, make(chan struct{})
-	go func() {
-		defer close(g.ended)
-		w.run(ctx, guardKept{g, c.Report})
-	}()
+	g.watch()
 	rs.guard = g
 	return g, nil
 }
@@ -112,9 +168,13 @@ func blockRules(c tunx.RouteConfig) []ruleKey {
 		if !c.TunnelLocal {
 			out = append(out, ruleKey{fam: fam, prio: c.PriorityBase + prioBlockLocal, table: unix.RT_TABLE_MAIN, suppress: true})
 		}
-		out = append(out, ruleKey{fam: fam, prio: c.PriorityBase + prioBlock, table: c.BlockTable, mark: c.Mark.Value, mask: c.Mark.Mask, invert: true})
+		out = append(out, blockRule(c, fam))
 	}
 	return out
+}
+
+func blockRule(c tunx.RouteConfig, fam uint8) ruleKey {
+	return ruleKey{fam: fam, prio: c.PriorityBase + prioBlock, table: c.BlockTable, mark: c.Mark.Value, mask: c.Mark.Mask, invert: true}
 }
 
 var defaultRoutes = []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)}

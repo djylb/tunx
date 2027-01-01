@@ -286,9 +286,6 @@ func TestNativePolicyLifecycle(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativePolicyLifecycle$", "-test.timeout=25s")
 	witness := filepath.Join(t.TempDir(), "crashed-guard.json")
 	// The child leaves its block behind. Should this test end before its own
 	// recovery, the host would stay without a network.
@@ -297,12 +294,19 @@ func TestNativePolicyLifecycle(t *testing.T) {
 			t.Error(e)
 		}
 	})
-	cmd.Env = append(os.Environ(), "TUNX_CRASH_INTERFACE="+name, "TUNX_CRASH_WITNESS="+witness)
-	output, err := cmd.CombinedOutput()
-	var exit *exec.ExitError
-	if !errors.As(err, &exit) || exit.ExitCode() != 37 {
-		t.Fatalf("child: %v\n%s", err, output)
+	crash := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNativePolicyLifecycle$", "-test.timeout=25s")
+		cmd.Env = append(os.Environ(), "TUNX_CRASH_INTERFACE="+name, "TUNX_CRASH_WITNESS="+witness)
+		output, e := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(e, &exit) || exit.ExitCode() != 37 {
+			t.Fatalf("child: %v\n%s", e, output)
+		}
 	}
+	crash()
 	afterRecover := readCrashGuard(t, witness)
 	// Replace one journaled row with a foreign row of exactly the same
 	// destination, interface and gateway before recovery.
@@ -347,6 +351,27 @@ func TestNativePolicyLifecycle(t *testing.T) {
 	if _, err = r.Routes(); !errors.Is(err, net.ErrClosed) {
 		t.Fatal(err)
 	}
+	if err = changeRoute(replaced, false, cfg.Table+1); err != nil {
+		t.Fatal(err)
+	}
+	crash()
+	if swept, err = RecoverFailOpen(cfg); err != nil || swept.Rules != 0 || swept.Routes == 0 {
+		t.Fatal(swept, err)
+	}
+	afterRecover = readCrashGuard(t, witness) // it still blocks
+	release, _, err = ClaimKeepingBlock(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	p, err := active(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyGuard(t, p.guard, true)
+	verifyGuard(t, openGuard(t, cfg), false)
+	release()
+	afterRecover()
 }
 
 // The socket is never connected. Read back the actual kernel option without
@@ -1103,5 +1128,62 @@ func TestNativeManyRoutes(t *testing.T) {
 	step("apply", len(via), set(1, via))
 	step("withdraw", 0, set(2, nil))
 	step("apply again", len(via), set(3, via))
-	step("recover", 0, func() error { _, err := p.sweep(); return err })
+	step("recover", 0, func() error { _, err := p.sweep(false); return err })
+}
+
+// The block that an owner left is in force at every moment until the guard of
+// the next claim replaces it, whatever that one is to do.
+func TestNativeKeptBlock(t *testing.T) {
+	old := nativeRoute{Link: 2, Dst: netip.MustParsePrefix("192.0.2.0/24")}
+	open := func(t *testing.T, was, keep bool) (*policy, routeTable, *[]bool, *int) {
+		p, table := fakeNativePolicy(t, routeTable{})
+		table[old] = observedRoute{marked: true}
+		p.log = journal{Anchor: true, Routes: []nativeRoute{old}}
+		p.log.Firewall.Block = was
+		var installed []bool
+		p.ops.replace = func(_ *firewall, p *policy, _ []netip.AddrPort, block bool) error {
+			if len(installed) == 0 && !table[old].marked {
+				t.Error("routes changed before the block was renewed")
+			}
+			installed = append(installed, block)
+			return nil
+		}
+		closed := 0
+		p.ops.closeGuard = func(*firewall, *policy) error { closed++; return nil }
+		if was && keep {
+			if _, err := p.takeOver(keep); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return p, table, &installed, &closed
+	}
+	for _, block := range []bool{true, false} {
+		p, table, installed, closed := open(t, true, true)
+		if len(table) != 0 || !p.log.Anchor || !slices.Equal(*installed, []bool{true}) {
+			t.Fatal(table, p.log, *installed)
+		}
+		// Changes of the policy before the guard opens keep blocking.
+		if err := p.updatePolicy(tunx.RoutePolicy{TunnelLocal: true}); err != nil || slices.Contains(*installed, false) || *closed != 0 {
+			t.Fatal(*installed, *closed, err)
+		}
+		g, err := p.openGuard(block)
+		if err != nil || *closed != 0 || (*installed)[len(*installed)-1] != block {
+			t.Fatal(*installed, *closed, err)
+		}
+		if _, err = p.openGuard(block); !errors.Is(err, fs.ErrExist) {
+			t.Fatal(err)
+		}
+		if err = g.Close(); err != nil || *closed != 1 || p.guard != nil {
+			t.Fatal(*closed, err)
+		}
+	}
+	// A guard that cannot open leaves the block.
+	p, _, _, closed := open(t, true, true)
+	p.ops.replace = func(*firewall, *policy, []netip.AddrPort, bool) error { return io.ErrUnexpectedEOF }
+	if _, err := p.openGuard(false); !errors.Is(err, io.ErrUnexpectedEOF) || p.guard == nil || !p.guard.held || !p.guard.block || *closed != 0 {
+		t.Fatal(err)
+	}
+	if _, err := p.sweep(p.guard.held); err != nil || !p.log.Anchor {
+		t.Fatal("the release removed the block", err)
+	}
 }

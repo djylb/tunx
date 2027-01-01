@@ -39,6 +39,8 @@ type firewallJournal struct {
 	// crashed run. Rest is what RecoverFailOpen leaves of the group.
 	Steer []steerRule `json:"steer,omitempty"`
 	Rest  string      `json:"rest,omitempty"`
+	// Block is set while Rest has the block of a guard.
+	Block bool `json:"block,omitempty"`
 	// Redirect is set from before the first redirection is in force.
 	Redirect bool   `json:"redirect,omitempty"`
 	Token    uint64 `json:"token"`
@@ -113,7 +115,7 @@ func flushAnchor(p *policy) (int, error) {
 	if err = disconnectSteered(p.log.Firewall.Steer, nil, false); err != nil {
 		return count, err
 	}
-	p.log.Firewall.Steer, p.log.Firewall.Rest = nil, ""
+	p.log.Firewall.Steer, p.log.Firewall.Rest, p.log.Firewall.Block = nil, "", false
 	// pfctl writes its receipt directly to the locked file. It survives a
 	// process exit between kernel enablement and the next JSON journal write.
 	token, err := tokenReceipt(p.store.lock)
@@ -293,11 +295,17 @@ func (f *firewall) redirect(p *policy) error {
 }
 
 func enablePF(p *policy) error {
+	lock := p.store.lock
+	if p.log.Firewall.Token == 0 { // an owner that ended before it wrote it down
+		var err error
+		if p.log.Firewall.Token, err = tokenReceipt(lock); err != nil {
+			return err
+		}
+	}
 	held, err := hasPFToken(p.log.Firewall.Token)
 	if err != nil || held {
 		return err
 	}
-	lock := p.store.lock
 	if err = lock.Truncate(0); err != nil {
 		return err
 	}
@@ -431,6 +439,7 @@ func (f *firewall) apply(p *policy) error {
 	rest := f.rest(rules, steer)
 	if rest != old.Rest || !slices.Equal(steer, old.Steer) {
 		p.log.Firewall.Steer, p.log.Firewall.Rest = slices.Concat(old.Steer, steer), rest
+		p.log.Firewall.Block = f.guard != nil && f.guard.block
 		if err = p.save(); err != nil {
 			p.log.Firewall = old
 			return err

@@ -19,7 +19,7 @@ func privileged() (tunx.Lack, string) { return tunx.LackUnsupported, "" }
 
 func guard(_ tunx.RouteConfig) (tunx.GuardFunc, error) { return nil, tunx.ErrNoDriver }
 
-func claim(_ tunx.RouteConfig) (func(), Swept, error) { return nil, Swept{}, tunx.ErrNoDriver }
+func claim(tunx.RouteConfig, bool) (func(), Swept, error) { return nil, Swept{}, tunx.ErrNoDriver }
 
 func recoverWithin(tunx.RouteConfig, tunx.TableRange) (Swept, error) {
 	return Swept{}, tunx.ErrNoDriver
@@ -32,4 +32,4 @@ func bindSocket(_ tunx.RouteConfig, _ string, _ int, _ syscall.RawConn) error {
 func updatePolicy(tunx.RouteConfig, tunx.RoutePolicy) error        { return tunx.ErrNoDriver }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, tunx.ErrNoDriver }
 
-func recoverFailOpen(c tunx.RouteConfig) error { return c.Validate() }
+func recoverFailOpen(tunx.RouteConfig) (Swept, error) { return Swept{}, tunx.ErrNoDriver }

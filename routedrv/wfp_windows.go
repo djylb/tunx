@@ -13,7 +13,6 @@ import (
 
 	"golang.org/x/sys/windows"
 
-	"github.com/djylb/tunx"
 	"github.com/djylb/tunx/internal/winip"
 )
 
@@ -131,6 +130,16 @@ type provider struct {
 type firewallJournal struct {
 	Provider string `json:"provider"`
 	Sublayer string `json:"sublayer"`
+	// Block is set from before persistent filters are in force.
+	Block bool `json:"block,omitempty"`
+}
+
+// remains reports whether the system keeps rules that block for this journal.
+func (j firewallJournal) remains() bool { return j.Block }
+
+func (j firewallJournal) of(keys wfpKeys) bool {
+	j.Block = false
+	return j == keys.journal()
 }
 
 type wfpKeys struct {
@@ -146,7 +155,7 @@ func firewallKeys(base uint32) wfpKeys {
 }
 
 func (keys wfpKeys) journal() firewallJournal {
-	return firewallJournal{keys.Provider.String(), keys.Sublayer.String()}
+	return firewallJournal{Provider: keys.Provider.String(), Sublayer: keys.Sublayer.String()}
 }
 
 type firewall struct{ ids []uint64 }
@@ -156,7 +165,11 @@ func (*firewall) steers() bool         { return false }
 func (*firewall) repair(*policy) error { return nil }
 func (*firewall) fault() error         { return nil }
 
-func recoverFailOpen(c tunx.RouteConfig) error { return c.Validate() }
+func (*firewall) adopt(*policy) {} // a change is a transaction
+
+// Filters go with the sweep.
+func (*policy) failOpen() error { return nil }
+
 func (*firewall) unlink(*policy, uint64) error { return nil }
 
 func withEngine(fn func(uintptr) error) (err error) {
@@ -316,7 +329,7 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 	return withEngine(func(h uintptr) error {
 		err := transaction(h, func() error {
 			if p.log.Anchor {
-				if keys.journal() != p.log.Firewall {
+				if !p.log.Firewall.of(keys) {
 					return fmt.Errorf("tunx: WFP journal does not match policy %d", p.cfg.PriorityBase)
 				}
 				if _, e := removeFilters(h, keys, connectLayers[:]); e != nil {
@@ -338,19 +351,25 @@ func (f *firewall) replace(p *policy, peers []netip.AddrPort, block bool) error 
 			if e != nil {
 				return e
 			}
-			if !p.log.Anchor {
+			if old := p.log; !old.Anchor || block && !old.Firewall.Block {
 				p.log.Anchor, p.log.Firewall = true, keys.journal()
+				p.log.Firewall.Block = block
 				if e = p.save(); e != nil {
-					p.log.Anchor = false
+					p.log.Anchor, p.log.Firewall = old.Anchor, old.Firewall
 					return e
 				}
 			}
 			return nil
 		})
-		if err == nil {
-			f.ids = ids
+		if err != nil {
+			return err
 		}
-		return err
+		f.ids = ids
+		if p.log.Firewall.Block && !block {
+			p.log.Firewall.Block = false
+			return p.save()
+		}
+		return nil
 	})
 }
 
@@ -476,7 +495,7 @@ func executablePath() (*uint16, error) {
 }
 
 func flushAnchor(p *policy) (int, error) {
-	if p.log.Firewall != firewallKeys(p.cfg.PriorityBase).journal() {
+	if !p.log.Firewall.of(firewallKeys(p.cfg.PriorityBase)) {
 		return 0, errors.New("tunx: WFP journal ownership mismatch")
 	}
 	var count int

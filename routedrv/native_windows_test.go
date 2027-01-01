@@ -386,14 +386,20 @@ func TestWFPFilterLifetime(t *testing.T) {
 	// The next recovery must tolerate the entire WFP hierarchy being absent.
 	failure := errors.New("journal write failed")
 	p.writeJournal = func([]byte) error { return failure }
-	_, err := p.recover()
+	again := func() (Swept, error) {
+		if err := p.load(); err != nil {
+			return Swept{}, err
+		}
+		return p.sweep(false)
+	}
+	_, err := again()
 	p.writeJournal = p.store.write
 	if !errors.Is(err, failure) {
 		t.Fatalf("first recovery: %v", err)
 	}
 	guardRemoval(t, g)()
 	for range 2 {
-		if swept, err := p.recover(); err != nil || swept.Rules != 0 || p.log.Anchor {
+		if swept, err := again(); err != nil || swept.Rules != 0 || p.log.Anchor {
 			t.Fatalf("recovery: %+v, anchor=%t, err=%v", swept, p.log.Anchor, err)
 		}
 	}

@@ -1,10 +1,8 @@
 package routedrv
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"net"
 	"net/netip"
@@ -284,28 +282,18 @@ func steerKills(before, after []steerRule, lapsed bool, state []byte) []pfKill {
 	return []pfKill{killOf(state, near, far), killOf(state, far, near)}
 }
 
-func recoverFailOpen(c tunx.RouteConfig) error {
-	if err := c.Validate(); err != nil {
-		return err
-	}
-	store, err := lockPolicy(c.PriorityBase)
-	if err != nil {
-		return err
-	}
-	p := &policy{cfg: c, store: store, writeJournal: store.write}
-	b, err := store.read()
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		err = nil
-	case err == nil:
-		if err = json.Unmarshal(b, &p.log); err == nil {
-			err = p.failOpen(flushRedirects, loadAnchor, disconnectSteered)
-		}
-	}
-	return errors.Join(err, store.close())
+// remains reports whether the system keeps rules that block for this journal.
+func (j firewallJournal) remains() bool { return j.Rest != "" }
+
+// adopt is before the first change of rules that an earlier owner left: a
+// change that fails goes back to them.
+func (f *firewall) adopt(p *policy) { f.rules = p.log.Firewall.Rest }
+
+func (p *policy) failOpen() error {
+	return p.failOpenWith(flushRedirects, loadAnchor, disconnectSteered)
 }
 
-func (p *policy) failOpen(flush func(*policy) error, load func(*policy, string) error, disconnect func(before, after []steerRule, lapsed bool) error) error {
+func (p *policy) failOpenWith(flush func(*policy) error, load func(*policy, string) error, disconnect func(before, after []steerRule, lapsed bool) error) error {
 	if !p.log.Anchor {
 		return nil
 	}

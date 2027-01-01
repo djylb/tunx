@@ -373,7 +373,7 @@ func TestFailOpen(t *testing.T) {
 	var after []steerRule
 	var flushed int
 	run := func() error {
-		return p.failOpen(func(*policy) error { flushed++; return nil }, func(_ *policy, s string) error { loaded = s; return nil }, func(_, kept []steerRule, _ bool) error { after = kept; return nil })
+		return p.failOpenWith(func(*policy) error { flushed++; return nil }, func(_ *policy, s string) error { loaded = s; return nil }, func(_, kept []steerRule, _ bool) error { after = kept; return nil })
 	}
 	if err := run(); err != nil || loaded != rest || flushed != 1 || len(after) != 1 || after[0].Through != "" {
 		t.Fatal(loaded, after, err)

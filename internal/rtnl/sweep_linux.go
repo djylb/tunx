@@ -45,6 +45,35 @@ func Sweep(c tunx.RouteConfig) (rules, routes int, err error) {
 // SweepWithin is Sweep for a policy of which others use some tables. It
 // leaves the routes of the tables that free rejects.
 func SweepWithin(c tunx.RouteConfig, free func(table uint32) bool) (rules, routes int, err error) {
+	return sweep(c, free, nil)
+}
+
+// SweepKeepingBlock is Sweep except for the rules and routes of a guard that
+// blocks, with its capture of DNS.
+func SweepKeepingBlock(c tunx.RouteConfig) (rules, routes int, err error) {
+	return sweep(c, func(table uint32) bool { return table != c.BlockTable }, slices.Concat(dnsRules(c), blockRules(c)))
+}
+
+// Blocks reports whether an earlier run left a block in force.
+func Blocks(c tunx.RouteConfig) (bool, error) {
+	fd, err := socket()
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = unix.Close(fd) }()
+	for _, fam := range []uint8{unix.AF_INET, unix.AF_INET6} {
+		present, err := policyRules(fd, fam)
+		if err != nil {
+			return false, err
+		}
+		if present[blockRule(c, fam)] {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func sweep(c tunx.RouteConfig, free func(table uint32) bool, keep []ruleKey) (rules, routes int, err error) {
 	fd, err := socket()
 	if err != nil {
 		return 0, 0, err
@@ -65,6 +94,9 @@ func SweepWithin(c tunx.RouteConfig, free func(table uint32) bool) (rules, route
 		ownerRules := tableRules(c, fam, prioOwner)
 		owner := ownerRules[len(ownerRules)-1]
 		want := func(r ruleKey) (ruleKey, bool) {
+			if slices.Contains(keep, r) {
+				return ruleKey{}, false
+			}
 			if r.prio == owner.prio && c.OwnerTables.Contains(r.table) {
 				k := owner
 				k.table = r.table
