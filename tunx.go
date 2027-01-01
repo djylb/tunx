@@ -394,9 +394,29 @@ type Steering struct {
 	// Inbound sends the answers back to connections that come from the
 	// router's interface. Without it they follow the routes of the host.
 	Inbound bool
+	// Redirects are TCP and UDP ports of the host itself that another listener
+	// of it answers for these senders. They end with the process as soon as
+	// routedrv.RecoverFailOpen runs, and the port answers as before.
+	Redirects []Redirect
 	// Retain keeps the packets dropped after the process ended without Close
 	// when routedrv.RecoverFailOpen releases the other entries.
 	Retain bool
+}
+
+// Redirect hands what is sent to one address of the host to a listener at
+// another port or address of it. Link-local addresses have no zone: they are
+// those of the interface the packets arrive on.
+type Redirect struct {
+	To, Listener netip.AddrPort
+}
+
+func (r Redirect) validate(v4 bool) error {
+	for _, a := range [...]netip.AddrPort{r.To, r.Listener} {
+		if ip := a.Addr(); !a.IsValid() || a.Port() == 0 || ip.Is4() != v4 || ip.Is4In6() || ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLoopback() {
+			return fmt.Errorf("tunx: invalid redirect %v to %v", r.To, r.Listener)
+		}
+	}
+	return nil
 }
 
 // Validate checks the entry before any change of the system.
@@ -408,6 +428,11 @@ func (s Steering) Validate() error {
 		return fmt.Errorf("tunx: invalid steering source %v", s.Source)
 	}
 	v4 := s.Source.Addr().Is4()
+	for _, r := range s.Redirects {
+		if err := r.validate(v4); err != nil {
+			return err
+		}
+	}
 	for _, list := range [...][]netip.Prefix{s.Destinations, s.Exclude} {
 		for _, d := range list {
 			if !d.IsValid() || d.Addr().Is4In6() || d.Addr().Is4() != v4 {

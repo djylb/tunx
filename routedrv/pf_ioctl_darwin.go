@@ -33,17 +33,28 @@ type pfRule struct {
 	_          uint32     // nr
 	_          [1024]byte // anchor path (root)
 	call       [1024]byte
-	_          [1040]byte // struct pf_rule, kept as fetched
+	rule       [1040]byte // struct pf_rule, kept as fetched but for its action
 }
 
-// installFilterHook makes anchor "tunx/*" the first root filter rule. Rules
+const pfRuleAction = 1004 // of the action within struct pf_rule
+
+// Actions of struct pf_rule. They select the ruleset.
+const (
+	pfFilter   = 0 // PF_PASS
+	pfRedirect = 8 // PF_RDR
+)
+
+// installHook makes anchor "tunx/*" the first root rule of a ruleset. Rules
 // in the host ruleset ahead of it (the com.apple anchors on a stock macOS)
 // could otherwise end evaluation with a quick pass before the guard sees the
 // packet, so its position is part of the guard's contract. The hook stays
 // after cleanup: an empty wildcard anchor matches nothing, and PF offers no
 // removal that verifies the rule's identity (DIOCCHANGERULE removes by index
 // under a ticket a concurrent ruleset load can reproduce).
-func installFilterHook() error {
+//
+// A redirection hook changes nothing for other packets either: an anchor
+// without a match leaves the evaluation to the rules behind it.
+func installHook(action uint8) error {
 	fd, err := unix.Open("/dev/pf", unix.O_RDWR|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return err
@@ -51,12 +62,17 @@ func installFilterHook() error {
 	defer func() { _ = unix.Close(fd) }()
 	// Get the active filter ticket first. A concurrent root replacement
 	// invalidates it, leaving that writer's ruleset intact.
+	list, present := "rules", hasFilterHook
+	if action == pfRedirect {
+		list, present = "nat", hasRedirectHook
+	}
 	var rule pfRule
+	rule.rule[pfRuleAction] = action
 	if err = pfIO(fd, 6, &rule); err != nil {
 		return err
-	} // DIOCGETRULES (PF_PASS)
-	root, err := pf("-s", "rules")
-	if err != nil || hasFilterHook(root) {
+	} // DIOCGETRULES
+	root, err := pf("-s", list)
+	if err != nil || present(root) {
 		return err
 	}
 	var pool struct {

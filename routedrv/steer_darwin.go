@@ -55,7 +55,7 @@ func (r *nativeRouter) Steer(list []tunx.Steering) error {
 	}
 	list = slices.Clone(list)
 	for i := range list {
-		list[i].Destinations, list[i].Exclude = slices.Clone(list[i].Destinations), slices.Clone(list[i].Exclude)
+		list[i].Destinations, list[i].Exclude, list[i].Redirects = slices.Clone(list[i].Destinations), slices.Clone(list[i].Exclude), slices.Clone(list[i].Redirects)
 	}
 	p := r.p
 	p.Lock()
@@ -299,17 +299,20 @@ func recoverFailOpen(c tunx.RouteConfig) error {
 		err = nil
 	case err == nil:
 		if err = json.Unmarshal(b, &p.log); err == nil {
-			err = p.failOpen(loadAnchor, disconnectSteered)
+			err = p.failOpen(flushRedirects, loadAnchor, disconnectSteered)
 		}
 	}
 	return errors.Join(err, store.close())
 }
 
-func (p *policy) failOpen(load func(*policy, string) error, disconnect func(before, after []steerRule, lapsed bool) error) error {
+func (p *policy) failOpen(flush func(*policy) error, load func(*policy, string) error, disconnect func(before, after []steerRule, lapsed bool) error) error {
 	if !p.log.Anchor {
 		return nil
 	}
 	log := &p.log.Firewall
+	if err := flush(p); err != nil {
+		return err
+	}
 	if err := load(p, log.Rest); err != nil {
 		return err
 	}

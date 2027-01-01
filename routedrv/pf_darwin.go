@@ -25,6 +25,8 @@ type firewall struct {
 	unread          error                          // why known is in use
 	load            func(*firewall, *policy) error // replaced in tests
 	rules, readback string
+	redirects       string // in force, as written
+	redirected      string // and as the system lists them
 }
 
 type guardRules struct {
@@ -37,7 +39,9 @@ type firewallJournal struct {
 	// crashed run. Rest is what RecoverFailOpen leaves of the group.
 	Steer []steerRule `json:"steer,omitempty"`
 	Rest  string      `json:"rest,omitempty"`
-	Token uint64      `json:"token"`
+	// Redirect is set from before the first redirection is in force.
+	Redirect bool   `json:"redirect,omitempty"`
+	Token    uint64 `json:"token"`
 }
 
 func pf(args ...string) (string, error) {
@@ -67,7 +71,9 @@ func anchor(c tunx.RouteConfig) string {
 	return "tunx/" + strconv.FormatUint(uint64(c.PriorityBase), 10)
 }
 
-func anchorRules(c tunx.RouteConfig) (string, error) {
+func anchorRules(c tunx.RouteConfig) (string, error) { return anchorList(c, "rules") }
+
+func anchorList(c tunx.RouteConfig, kind string) (string, error) {
 	names, err := pf("-v", "-s", "Anchors")
 	if err != nil {
 		return "", err
@@ -75,10 +81,24 @@ func anchorRules(c tunx.RouteConfig) (string, error) {
 	if !slices.Contains(strings.Fields(names), anchor(c)) {
 		return "", nil
 	}
-	return pf("-a", anchor(c), "-s", "rules")
+	return pf("-a", anchor(c), "-s", kind)
+}
+
+func flushRedirects(p *policy) error {
+	if !p.log.Firewall.Redirect {
+		return nil
+	}
+	if _, err := runPF(p.store.lock, "", "-a", anchor(p.cfg), "-F", "nat"); err != nil {
+		return err
+	}
+	p.log.Firewall.Redirect = false
+	return nil
 }
 
 func flushAnchor(p *policy) (int, error) {
+	if err := flushRedirects(p); err != nil {
+		return 0, err
+	}
 	rules, err := anchorRules(p.cfg)
 	if err != nil {
 		return 0, err
@@ -147,6 +167,17 @@ func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 	return b.String(), nil
 }
 
+// hasRedirectHook looks for the anchor ahead of the other redirections, of
+// which the first match counts.
+func hasRedirectHook(rules string) bool {
+	for line := range strings.SplitSeq(rules, "\n") {
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "rdr") {
+			return line == `rdr-anchor "tunx/*" all` || line == `rdr-anchor "tunx/*"`
+		}
+	}
+	return false
+}
+
 func hasFilterHook(rules string) bool {
 	for line := range strings.SplitSeq(rules, "\n") {
 		line = strings.TrimSpace(line)
@@ -175,8 +206,90 @@ func (f *firewall) intact(p *policy) (bool, error) {
 	if rules, _, e := f.render(p); e != nil || rules != f.rules {
 		return false, e
 	}
+	if ok, e := f.redirectsIntact(p); e != nil || !ok {
+		return false, e
+	}
+	if f.rules == "" {
+		return true, nil
+	}
 	actual, err := anchorRules(p.cfg)
 	return actual != "" && actual == f.readback, err
+}
+
+func (f *firewall) redirectsIntact(p *policy) (bool, error) {
+	if f.redirectText() != f.redirects {
+		return false, nil
+	}
+	if f.redirects == "" {
+		return true, nil
+	}
+	root, err := pf("-s", "nat")
+	if err != nil || !hasRedirectHook(root) {
+		return false, err
+	}
+	actual, err := anchorList(p.cfg, "nat")
+	return actual == f.redirected, err
+}
+
+// redirectText writes the redirections of every router once.
+func (f *firewall) redirectText() string {
+	var lines []string
+	for _, s := range f.steered() {
+		for _, r := range s.Redirects {
+			line := fmt.Sprintf("rdr on %s %s proto { tcp udp } from %s to %s port = %d -> %s port %d\n", s.Interface, pfFamilyName(s.Source), s.Source, r.To.Addr(), r.To.Port(), r.Listener.Addr(), r.Listener.Port())
+			if !slices.Contains(lines, line) {
+				lines = append(lines, line)
+			}
+		}
+	}
+	return strings.Join(lines, "")
+}
+
+// redirect brings the redirections of the policy into force. Ended, they
+// leave the connections under way alone: each name server query is one.
+func (f *firewall) redirect(p *policy) error {
+	text := f.redirectText()
+	if text == "" {
+		f.redirects, f.redirected = "", ""
+		if !p.log.Firewall.Redirect {
+			return nil
+		}
+		if err := flushRedirects(p); err != nil {
+			return err
+		}
+		return p.save()
+	}
+	if ok, err := f.redirectsIntact(p); err == nil && ok {
+		return nil
+	}
+	root, err := pf("-s", "nat")
+	if err != nil {
+		return err
+	}
+	if !hasRedirectHook(root) {
+		if err = installHook(pfRedirect); err != nil {
+			return err
+		}
+	}
+	if !p.log.Firewall.Redirect {
+		p.log.Firewall.Redirect = true
+		if err = p.save(); err != nil {
+			p.log.Firewall.Redirect = false
+			return err
+		}
+	}
+	if _, err = runPF(p.store.lock, text, "-N", "-a", anchor(p.cfg), "-f", "-"); err != nil {
+		return err
+	}
+	canonical, err := anchorList(p.cfg, "nat")
+	if err == nil && strings.TrimSpace(canonical) == "" {
+		err = errors.New("tunx: PF redirections missing after replacement")
+	}
+	if err != nil {
+		return err
+	}
+	f.redirects, f.redirected = text, canonical
+	return nil
 }
 
 func enablePF(p *policy) error {
@@ -274,7 +387,7 @@ func (f *firewall) apply(p *policy) error {
 	if err != nil {
 		return err
 	}
-	if rules == "" {
+	if rules == "" && f.redirectText() == "" {
 		return f.withdraw(p)
 	}
 	root, err := pf("-s", "rules")
@@ -286,7 +399,11 @@ func (f *firewall) apply(p *policy) error {
 		if e != nil {
 			return e
 		}
-		if strings.TrimSpace(existing) != "" {
+		translations, e := anchorList(p.cfg, "nat")
+		if e != nil {
+			return e
+		}
+		if strings.TrimSpace(existing+translations) != "" {
 			return errors.New("tunx: PF anchor already contains foreign rules")
 		}
 		p.log.Anchor = true
@@ -302,7 +419,7 @@ func (f *firewall) apply(p *policy) error {
 		lapsed = e != nil || actual == "" || actual != f.readback
 	}
 	if !hasFilterHook(root) {
-		if err = installFilterHook(); err != nil {
+		if err = installHook(pfFilter); err != nil {
 			return err
 		}
 	}
@@ -324,7 +441,7 @@ func (f *firewall) apply(p *policy) error {
 	}
 	// Save the kernel's expanded representation for subsequent drift checks.
 	canonical, err := anchorRules(p.cfg)
-	if err == nil && strings.TrimSpace(canonical) == "" {
+	if err == nil && rules != "" && strings.TrimSpace(canonical) == "" {
 		err = errors.New("tunx: PF anchor missing after replacement")
 	}
 	if err == nil && f.guard != nil {
@@ -332,6 +449,9 @@ func (f *firewall) apply(p *policy) error {
 	}
 	if err == nil {
 		err = disconnectSteered(old.Steer, steer, lapsed)
+	}
+	if err == nil {
+		err = f.redirect(p)
 	}
 	if err != nil {
 		undo := loadAnchor(p, f.rules)
@@ -357,7 +477,7 @@ func (f *firewall) close(p *policy) error {
 }
 
 func (f *firewall) withdraw(p *policy) error {
-	f.rules, f.readback = "", ""
+	f.rules, f.readback, f.redirects, f.redirected = "", "", "", ""
 	if !p.log.Anchor {
 		return nil
 	}

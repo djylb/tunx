@@ -371,10 +371,11 @@ func TestFailOpen(t *testing.T) {
 	p.log = journal{Anchor: true, Firewall: firewallJournal{Steer: rules, Rest: rest, Token: 7}}
 	var loaded string
 	var after []steerRule
+	var flushed int
 	run := func() error {
-		return p.failOpen(func(_ *policy, s string) error { loaded = s; return nil }, func(_, kept []steerRule, _ bool) error { after = kept; return nil })
+		return p.failOpen(func(*policy) error { flushed++; return nil }, func(_ *policy, s string) error { loaded = s; return nil }, func(_, kept []steerRule, _ bool) error { after = kept; return nil })
 	}
-	if err := run(); err != nil || loaded != rest || len(after) != 1 || after[0].Through != "" {
+	if err := run(); err != nil || loaded != rest || flushed != 1 || len(after) != 1 || after[0].Through != "" {
 		t.Fatal(loaded, after, err)
 	}
 	if !saved.Anchor || saved.Firewall.Token != 7 || !slices.Equal(saved.Firewall.Steer, after) {
