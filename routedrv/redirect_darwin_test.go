@@ -159,8 +159,11 @@ func TestNativeRedirect(t *testing.T) {
 			packet := pkt.IPv4Packet
 			if src.Is6() {
 				packet = pkt.IPv6Packet
-				binary.BigEndian.PutUint16(udp[6:], pkt.Checksum(udp, pkt.Pseudo6(src, to.Addr(), 17, len(udp))))
 			}
+			// Resolvers send one. Without it, macOS gives a packet that it
+			// rewrites a wrong one and then drops it. The prefix of mapped
+			// IPv4 addresses does not change the sum.
+			binary.BigEndian.PutUint16(udp[6:], pkt.Checksum(udp, pkt.Pseudo6(src, to.Addr(), 17, len(udp))))
 			if _, e := from.Write(packet(src, to.Addr(), 17, udp)); e != nil {
 				t.Fatal(e)
 			}
