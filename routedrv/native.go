@@ -164,21 +164,15 @@ func (p *policy) recover() (Swept, error) {
 
 func (p *policy) sweep() (Swept, error) {
 	var swept Swept
-	var errs []error
 	// Keep the guard in force until the routes and interface metrics are back.
-	for _, row := range slices.Backward(slices.Clone(p.log.Routes)) {
-		removed, e := p.remove(row)
-		if e != nil {
-			errs = append(errs, e)
-			continue
-		}
-		if removed {
-			swept.Routes++
-		}
-	}
-	if err := errors.Join(errs...); err != nil {
+	rows := slices.Clone(p.log.Routes)
+	slices.Reverse(rows)
+	removed, err := p.remove(rows...)
+	swept.Routes = len(removed)
+	if err != nil {
 		return swept, err
 	}
+	var errs []error
 	for _, m := range slices.Backward(slices.Clone(p.log.Metrics)) {
 		if err := p.restoreMetric(m); err != nil {
 			errs = append(errs, err)
@@ -402,18 +396,20 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 		scopeDefaults(p, v4, before, want)
 	}
 	var errs []error
-	for _, row := range slices.Clone(p.log.Routes) {
+	var stale, missing []nativeRoute
+	for _, row := range p.log.Routes {
 		if (row.Link == r.link || row.Scoped) && row.Dst.Addr().Is4() == v4 && !want[row] {
-			removed, e := p.remove(row)
-			if e != nil {
-				errs = append(errs, e)
-			} else if removed {
-				delete(before, row)
-			}
+			stale = append(stale, row)
 		}
 	}
+	removed, err := p.remove(stale...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, row := range removed {
+		delete(before, row)
+	}
 	competing := competingGateways(before, want, gw)
-	var added []nativeRoute
 	for row := range want {
 		if competing[row] {
 			continue
@@ -426,17 +422,19 @@ func (r *nativeRouter) family(v4 bool, c *tunx.RouteCheck) error {
 			}
 			continue
 		}
-		if err = p.add(row); err != nil {
-			errs = append(errs, err)
-			continue
-		}
+		missing = append(missing, row)
+	}
+	added, err := p.add(missing...)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	for _, row := range added {
 		if !row.Scoped && !row.Gateway.IsValid() && row.Link == r.link {
 			if r.installed == nil {
 				r.installed = make(map[nativeRoute]bool)
 			}
 			r.installed[row] = true
 		}
-		added = append(added, row)
 	}
 	after, err := r.read(v4)
 	if err != nil {
@@ -509,27 +507,51 @@ func competingGateways(table routeTable, want map[nativeRoute]bool, gw netip.Add
 	return conflicts
 }
 
-func (p *policy) add(row nativeRoute) error {
-	if !slices.Contains(p.log.Routes, row) {
-		p.log.Routes = append(p.log.Routes, row)
+// add writes all rows down before the first change, with one write for all of
+// them: each reaches the disk. It returns the rows it has added.
+func (p *policy) add(rows ...nativeRoute) ([]nativeRoute, error) {
+	old := p.log.Routes
+	known := make(map[nativeRoute]bool, len(old))
+	for _, row := range old {
+		known[row] = true
+	}
+	fresh := slices.DeleteFunc(slices.Clone(rows), func(row nativeRoute) bool { return known[row] })
+	if len(fresh) != 0 {
+		p.log.Routes = slices.Concat(old, fresh)
 		if err := p.save(); err != nil {
-			p.log.Routes = p.log.Routes[:len(p.log.Routes)-1]
-			return err
+			p.log.Routes = old
+			return nil, err
 		}
 	}
-	err := p.ops.change(row, true, p.cfg.Table)
-	if errors.Is(err, fs.ErrExist) {
-		return errors.Join(err, p.forget(row))
+	var added, foreign []nativeRoute
+	var errs []error
+	for _, row := range rows {
+		err := p.ops.change(row, true, p.cfg.Table)
+		switch {
+		case err == nil:
+			added = append(added, row)
+			continue
+		case errors.Is(err, fs.ErrExist):
+			foreign = append(foreign, row)
+		}
+		errs = append(errs, err)
 	}
-	return err
+	return added, errors.Join(errors.Join(errs...), p.forget(foreign...))
 }
 
-func (p *policy) forget(row nativeRoute) error {
-	if r := p.links[row.Link]; r != nil {
-		delete(r.installed, row)
+func (p *policy) forget(rows ...nativeRoute) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	gone := make(map[nativeRoute]bool, len(rows))
+	for _, row := range rows {
+		gone[row] = true
+		if r := p.links[row.Link]; r != nil {
+			delete(r.installed, row)
+		}
 	}
 	old := p.log.Routes
-	p.log.Routes = slices.DeleteFunc(slices.Clone(old), func(r nativeRoute) bool { return row == r })
+	p.log.Routes = slices.DeleteFunc(slices.Clone(old), func(row nativeRoute) bool { return gone[row] })
 	if err := p.save(); err != nil {
 		p.log.Routes = old
 		return err
@@ -537,27 +559,51 @@ func (p *policy) forget(row nativeRoute) error {
 	return nil
 }
 
-// Re-read the full key and marker immediately before a destructive change.
-// Retain the journal entry until removal is confirmed.
-func (p *policy) remove(row nativeRoute) (bool, error) {
-	table, err := p.ops.read(row.Dst.Addr().Is4(), p.log.Table)
-	if err != nil {
-		return false, err
+// remove reads the full keys and markers again right before the destructive
+// changes, and keeps each journal entry until the removal is confirmed. It
+// returns the rows it has removed; those that were gone are forgotten.
+func (p *policy) remove(rows ...nativeRoute) ([]nativeRoute, error) {
+	var removed, gone []nativeRoute
+	var errs []error
+	for _, v4 := range []bool{true, false} {
+		var changed []nativeRoute
+		of := slices.DeleteFunc(slices.Clone(rows), func(row nativeRoute) bool { return row.Dst.Addr().Is4() != v4 })
+		if len(of) == 0 {
+			continue
+		}
+		table, err := p.ops.read(v4, p.log.Table)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, row := range of {
+			if !table[row].marked {
+				gone = append(gone, row)
+			} else if err = p.ops.change(row, false, p.log.Table); err != nil {
+				errs = append(errs, err)
+			} else {
+				changed = append(changed, row)
+			}
+		}
+		if len(changed) == 0 {
+			continue
+		}
+		if table, err = p.ops.read(v4, p.log.Table); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		for _, row := range changed {
+			if table[row].marked {
+				errs = append(errs, fmt.Errorf("tunx: route %s still present", row.Dst))
+			} else {
+				removed = append(removed, row)
+			}
+		}
 	}
-	if !table[row].marked {
-		return false, p.forget(row)
+	if err := p.forget(slices.Concat(gone, removed)...); err != nil {
+		return nil, errors.Join(errors.Join(errs...), err)
 	}
-	if err = p.ops.change(row, false, p.log.Table); err != nil {
-		return false, err
-	}
-	table, err = p.ops.read(row.Dst.Addr().Is4(), p.log.Table)
-	if err != nil {
-		return false, err
-	}
-	if table[row].marked {
-		return false, fmt.Errorf("tunx: route %s still present", row.Dst)
-	}
-	return true, p.forget(row)
+	return removed, errors.Join(errs...)
 }
 
 func (r *nativeRouter) Close() error {

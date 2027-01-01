@@ -98,7 +98,8 @@ func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (
 		}
 		hosts[dst], want[path] = true, true
 	}
-	for _, row := range slices.Clone(p.log.Routes) {
+	var stale []nativeRoute
+	for _, row := range p.log.Routes {
 		if row.Scoped || row.Dst.Addr().Is4() != v4 || want[row] {
 			continue
 		}
@@ -106,25 +107,32 @@ func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (
 		if p.links[row.Link] != nil && !hosts[row.Dst] {
 			continue
 		}
-		removed, err := p.remove(row)
-		if err != nil {
-			return nil, err
-		}
-		if removed {
-			delete(table, row)
+		stale = append(stale, row)
+	}
+	removed, err := p.remove(stale...)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range removed {
+		delete(table, row)
+	}
+	var missing []nativeRoute
+	for row := range want {
+		if _, exists := table[row]; !exists {
+			missing = append(missing, row)
 		}
 	}
-	for row := range want {
-		if _, exists := table[row]; exists {
-			continue
-		}
-		if err := p.add(row); err != nil {
-			return nil, err
-		}
-		after, err := p.ops.read(v4, p.cfg.Table)
-		if err != nil {
-			return nil, err
-		}
+	if len(missing) == 0 {
+		return hosts, nil
+	}
+	if _, err = p.add(missing...); err != nil {
+		return nil, err
+	}
+	after, err := p.ops.read(v4, p.cfg.Table)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range missing {
 		if !after[row].marked {
 			return nil, fmt.Errorf("tunx: missing physical route to %s", row.Dst)
 		}

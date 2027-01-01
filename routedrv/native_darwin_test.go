@@ -2,6 +2,7 @@ package routedrv
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
@@ -329,5 +330,42 @@ func TestPFAnchorReadback(t *testing.T) {
 		if err != nil || !strings.Contains(back, "block drop out quick") || !strings.Contains(back, "198.18.0.1") {
 			t.Fatalf("block %v readback %q %v", block, back, err)
 		}
+	}
+}
+
+func TestFollowTableJoinsChanges(t *testing.T) {
+	const events = 500
+	read, checks := 0, 0
+	all, last := make(chan struct{}), errors.New("closed")
+	began, checked := make(chan struct{}), make(chan struct{})
+	err := followTable(func(b []byte) (int, error) {
+		if read++; read == 2 {
+			<-began
+		}
+		switch {
+		case read <= events:
+			b[3] = unix.RTM_ADD
+			return 4, nil
+		case read == events+1:
+			b[3] = unix.RTM_MISS
+			close(all)
+			return 4, nil
+		}
+		<-checked // what came during the first check had one of its own
+		return 0, last
+	}, func() bool {
+		if checks++; checks == 1 {
+			close(began)
+			<-all
+		} else {
+			close(checked)
+		}
+		return true
+	})
+	if !errors.Is(err, last) || checks != 2 {
+		t.Fatal(checks, err)
+	}
+	if err = followTable(func(b []byte) (int, error) { b[3] = unix.RTM_ADD; return 4, nil }, func() bool { return false }); err != nil {
+		t.Fatal(err)
 	}
 }

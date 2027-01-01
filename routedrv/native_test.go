@@ -697,7 +697,7 @@ func TestNativeRouteReadFailure(t *testing.T) {
 	if got, err := r.Set(1, []netip.Prefix{dst}, nil, netip.Addr{}, netip.Addr{}); !errors.Is(err, fault) || got != (tunx.Applied{}) {
 		t.Fatal(got, err)
 	}
-	if removed, err := p.remove(row); !errors.Is(err, fault) || removed || !slices.Contains(p.log.Routes, row) {
+	if removed, err := p.remove(row); !errors.Is(err, fault) || len(removed) != 0 || !slices.Contains(p.log.Routes, row) {
 		t.Fatal(removed, err)
 	}
 }
@@ -1047,4 +1047,54 @@ func TestNativeLocalGuardLifetime(t *testing.T) {
 			t.Fatal("guard lifetime", err)
 		}
 	}
+}
+
+// Each write of the journal reaches the disk, and a full plan has hundreds of
+// routes: their number must not decide how often that happens.
+func TestNativeManyRoutes(t *testing.T) {
+	p, table := fakeNativePolicy(t, routeTable{})
+	var saved journal
+	writes, reads := 0, 0
+	p.writeJournal = func(b []byte) error {
+		writes++
+		saved = journal{}
+		return json.Unmarshal(b, &saved)
+	}
+	read, change := p.ops.read, p.ops.change
+	p.ops.read = func(v4 bool, marker uint32) (routeTable, error) {
+		reads++
+		return read(v4, marker)
+	}
+	p.ops.change = func(row nativeRoute, add bool, marker uint32) error {
+		if !slices.Contains(saved.Routes, row) {
+			t.Fatal("changed before it was written down", row)
+		}
+		return change(row, add, marker)
+	}
+	r := &nativeRouter{p: p, link: 2, name: "test", done: make(chan struct{})}
+	p.links[r.link] = r
+	var via []netip.Prefix
+	for i := range 300 {
+		via = append(via, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(i / 128), byte(i * 2), 0}), 24))
+	}
+	step := func(name string, routes int, do func() error) {
+		t.Helper()
+		writes, reads = 0, 0
+		if err := do(); err != nil {
+			t.Fatal(name, err)
+		}
+		if len(table) != routes || len(saved.Routes) != routes || writes > 4 || reads > 16 {
+			t.Fatalf("%s: %d routes, %d written down, %d writes, %d reads", name, len(table), len(saved.Routes), writes, reads)
+		}
+	}
+	set := func(version uint64, via []netip.Prefix) func() error {
+		return func() error {
+			_, err := r.Set(version, via, nil, netip.Addr{}, netip.Addr{})
+			return err
+		}
+	}
+	step("apply", len(via), set(1, via))
+	step("withdraw", 0, set(2, nil))
+	step("apply again", len(via), set(3, via))
+	step("recover", 0, func() error { _, err := p.sweep(); return err })
 }

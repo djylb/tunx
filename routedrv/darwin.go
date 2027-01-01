@@ -310,25 +310,55 @@ func watchRoutes(ctx context.Context, r *nativeRouter, report func(tunx.RouteChe
 		}
 		_ = f.Close()
 	}()
-	buf := make([]byte, 65536)
-	for {
-		n, e := f.Read(buf)
-		if e != nil {
-			if !errors.Is(e, os.ErrClosed) {
-				report(tunx.RouteCheck{}, e)
-			}
-			return
+	err = followTable(f.Read, func() bool {
+		check, e := r.Routes()
+		if errors.Is(e, net.ErrClosed) {
+			return false
 		}
-		if n < 4 {
-			continue
-		}
-		switch buf[3] {
-		case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE, unix.RTM_IFINFO, unix.RTM_NEWADDR, unix.RTM_DELADDR:
-			check, e := r.Routes()
-			if errors.Is(e, net.ErrClosed) {
+		report(check, e)
+		return true
+	})
+	if err != nil && !errors.Is(err, os.ErrClosed) {
+		report(tunx.RouteCheck{}, err)
+	}
+}
+
+// followTable checks after changes of the table until check returns false or
+// read fails. Everything that arrives during a check, such as one message for
+// each route of a plan, needs only one more.
+func followTable(read func([]byte) (int, error), check func() bool) error {
+	changed, failed, stop := make(chan struct{}, 1), make(chan error, 1), make(chan struct{})
+	defer close(stop)
+	go func() {
+		buf := make([]byte, 65536)
+		for {
+			n, err := read(buf)
+			if err != nil {
+				failed <- err
 				return
 			}
-			report(check, e)
+			if n < 4 {
+				continue
+			}
+			switch buf[3] {
+			case unix.RTM_ADD, unix.RTM_DELETE, unix.RTM_CHANGE, unix.RTM_IFINFO, unix.RTM_NEWADDR, unix.RTM_DELADDR:
+				select {
+				case changed <- struct{}{}:
+				case <-stop:
+					return
+				default:
+				}
+			}
+		}
+	}()
+	for {
+		select {
+		case err := <-failed:
+			return err
+		case <-changed:
+			if !check() {
+				return nil
+			}
 		}
 	}
 }
