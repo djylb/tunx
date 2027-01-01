@@ -91,6 +91,7 @@ const (
 // enableIPv6 gives the interface a link-local address. Without any IPv6
 // address macOS refuses every IPv6 route over it, also those of a policy that
 // only keeps IPv6 from taking another way.
+// The first address makes macOS add one derived from a hardware address too.
 func (p *platform) enableIPv6() error {
 	ip := [16]byte{0: 0xfe, 1: 0x80}
 	_, _ = rand.Read(ip[8:])

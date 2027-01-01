@@ -47,7 +47,8 @@ func TestIPv6RouteWithoutAddressRoot(t *testing.T) {
 			local++
 		}
 	}
-	if err != nil || local != 1 {
+	// The system adds one of its own to the first.
+	if err != nil || local == 0 {
 		t.Fatal(list, err)
 	}
 }

@@ -122,8 +122,13 @@ func readTable(v4 bool, marker uint32) (routeTable, error) {
 	if v4 {
 		family = unix.AF_INET
 	}
-	// FetchRIB probes the size again when the table grew before the copy (ENOMEM).
-	rib, err := route.FetchRIB(family, route.RIBTypeRoute, 0)
+	// The table may outgrow its probed size again and again while many routes
+	// are added; FetchRIB itself gives up after a few probes.
+	var rib []byte
+	err := error(unix.ENOMEM)
+	for try := 0; try < 10 && errors.Is(err, unix.ENOMEM); try++ {
+		rib, err = route.FetchRIB(family, route.RIBTypeRoute, 0)
+	}
 	if err != nil {
 		return nil, err
 	}
