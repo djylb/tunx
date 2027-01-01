@@ -39,7 +39,8 @@ func (dr *Driver) open(c tunx.TunConfig) (tunx.Device, error) {
 type dev struct {
 	d        tun.Device
 	name     string
-	bufs     [][]byte
+	batch    int
+	bufs     [][]byte // staging, allocated by the first read that needs it
 	sizes    []int
 	wbuf     []byte
 	readErr  error
@@ -47,17 +48,16 @@ type dev struct {
 	n, i     int
 	rmu, wmu sync.Mutex
 	offload  tunx.Offload
+
+	roomMu sync.Mutex // orders a native read against SetMTU
+	need   int        // what the buffers of a native read must hold
+	room   int        // what those of the read in progress hold; 0: none
 }
 
 var _ tunx.BatchDevice = (*dev)(nil)
 
 func newDev(d tun.Device, name string, c tunx.TunConfig) (*dev, error) {
-	x := &dev{d: d, name: name, offload: nativeOffload(d)}
-	bs := max(d.BatchSize(), 1)
-	x.bufs, x.sizes = make([][]byte, bs), make([]int, bs)
-	for i := range x.bufs {
-		x.bufs[i] = make([]byte, offset+max(c.MTU, 1500)+64)
-	}
+	x := &dev{d: d, name: name, offload: nativeOffload(d), batch: max(d.BatchSize(), 1), need: readRoom(c.MTU)}
 	x.wbuf = make([]byte, offset+maxPacket)
 	if err := x.plat.init(x, c); err != nil {
 		return nil, errors.Join(err, x.plat.close(), closeTUN(d))
@@ -65,7 +65,7 @@ func newDev(d tun.Device, name string, c tunx.TunConfig) (*dev, error) {
 	return x, nil
 }
 
-func (x *dev) BatchSize() int        { return len(x.bufs) }
+func (x *dev) BatchSize() int        { return x.batch }
 func (x *dev) Offload() tunx.Offload { return x.offload }
 
 func (x *dev) Read(b []byte) (int, error) {
@@ -82,10 +82,12 @@ func (x *dev) ReadBatch(bufs [][]byte, sizes []int, head int) (int, error) {
 	defer x.rmu.Unlock()
 
 	if x.i == x.n {
-		if head >= offset && len(bufs) >= x.BatchSize() && x.directRead(bufs[:x.BatchSize()], head) {
-			return x.readNative(bufs[:x.BatchSize()], sizes[:x.BatchSize()], head)
+		if direct := x.beginRead(bufs, head); direct {
+			defer x.endRead()
+			return x.readNative(bufs[:x.batch], sizes[:x.batch], head)
 		}
 		n, err := x.readNative(x.bufs, x.sizes, offset)
+		x.endRead()
 		if n == 0 {
 			return 0, err
 		}
@@ -107,13 +109,37 @@ func (x *dev) ReadBatch(bufs [][]byte, sizes []int, head int) (int, error) {
 	return count, nil
 }
 
-func (x *dev) directRead(bufs [][]byte, head int) bool {
-	for _, b := range bufs {
-		if len(b)-head < len(x.bufs[0])-offset {
-			return false
+// readRoom is what a read buffer must hold for a device with this MTU.
+func readRoom(mtu int) int { return max(mtu, 1500) + 64 }
+
+// beginRead admits a native read and reports whether it fills the caller's
+// buffers. Otherwise it fills the staging ones. Under rmu.
+func (x *dev) beginRead(bufs [][]byte, head int) (direct bool) {
+	x.roomMu.Lock()
+	defer x.roomMu.Unlock()
+	if head >= offset && len(bufs) >= x.batch {
+		x.room = len(bufs[0]) - head
+		for _, b := range bufs[1:x.batch] {
+			x.room = min(x.room, len(b)-head)
+		}
+		if x.room >= x.need {
+			return true
 		}
 	}
-	return true
+	if len(x.bufs) == 0 || len(x.bufs[0])-offset < x.need {
+		x.bufs, x.sizes = make([][]byte, x.batch), make([]int, x.batch)
+		for i := range x.bufs {
+			x.bufs[i] = make([]byte, offset+x.need)
+		}
+	}
+	x.room = len(x.bufs[0]) - offset
+	return false
+}
+
+func (x *dev) endRead() {
+	x.roomMu.Lock()
+	x.room = 0
+	x.roomMu.Unlock()
 }
 
 func (x *dev) readNative(bufs [][]byte, sizes []int, head int) (int, error) {
@@ -159,17 +185,24 @@ func (x *dev) WriteBatch(bufs [][]byte, head int) (int, error) {
 	return n, err
 }
 
-// SetMTU resizes this device in place when its reader can still hold a
-// complete packet. A larger batch needs a newly opened device: Read may
-// already be blocked in the kernel with its old buffers.
+// SetMTU resizes this device in place. A read blocked in the kernel keeps
+// its buffers: when they cannot hold a packet of the new size, the larger MTU
+// needs a newly opened device.
 func (x *dev) SetMTU(mtu int) error {
 	if err := validateMTU(mtu); err != nil {
 		return err
 	}
-	if mtu > len(x.bufs[0])-offset {
+	x.roomMu.Lock()
+	defer x.roomMu.Unlock()
+	if x.room > 0 && mtu > x.room {
 		return errors.ErrUnsupported
 	}
-	return x.plat.setMTU(mtu)
+	if err := x.plat.setMTU(mtu); err != nil {
+		return err
+	}
+	// Packets queued before a smaller MTU can still have the old size.
+	x.need = max(x.need, readRoom(mtu))
+	return nil
 }
 func (x *dev) Layer() tunx.Layer     { return tunx.L3 }
 func (x *dev) MAC() net.HardwareAddr { return nil }

@@ -5,9 +5,12 @@ package tundrv
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/djylb/tunx"
@@ -103,4 +106,93 @@ func TestLinuxTUNPreferredSourcesInNetns(t *testing.T) {
 		}
 		return apply(3, nil, nil)
 	})
+}
+
+// A reader with room for the largest packet keeps its device when the MTU
+// grows, also while it waits. One with small buffers needs a new device.
+func TestLinuxTUNGrowsInPlace(t *testing.T) {
+	for _, room := range []int{maxPacket, 1600} {
+		t.Run(strconv.Itoa(room), func(t *testing.T) {
+			testkit.InNetns(t, func() (err error) {
+				d, err := new(Driver).OpenTUN(tunx.TunConfig{Name: "tun%d", MTU: 1400})
+				if err != nil {
+					return err
+				}
+				dev := d.(*dev)
+				bufs, sizes := make([][]byte, dev.BatchSize()), make([]int, dev.BatchSize())
+				for i := range bufs {
+					bufs[i] = make([]byte, offset+room)
+				}
+				type read struct {
+					size int
+					err  error
+				}
+				reads := make(chan read)
+				go func() {
+					defer close(reads)
+					for {
+						n, err := dev.ReadBatch(bufs, sizes, offset)
+						for _, size := range sizes[:n] {
+							reads <- read{size: size}
+						}
+						if err != nil {
+							reads <- read{err: err}
+							return
+						}
+					}
+				}()
+				defer func() {
+					err = errors.Join(err, dev.Close())
+					for range reads {
+					}
+				}()
+				local, remote := netip.MustParsePrefix("192.0.2.1/32"), netip.MustParseAddr("192.0.2.2")
+				if _, err := dev.Configure(1, []netip.Prefix{local}, []tunx.Route{{Dst: netip.PrefixFrom(remote, 32)}}); err != nil {
+					return err
+				}
+				c, err := net.DialUDP("udp4", nil, net.UDPAddrFromAddrPort(netip.AddrPortFrom(remote, 9)))
+				if err != nil {
+					return err
+				}
+				defer func() { err = errors.Join(err, c.Close()) }()
+				pass := func(payload int) error {
+					if _, err := c.Write(make([]byte, payload)); err != nil {
+						return err
+					}
+					for r := range reads {
+						if r.err != nil {
+							return r.err
+						}
+						if r.size == payload+28 {
+							return nil
+						}
+					}
+					return io.ErrUnexpectedEOF
+				}
+				if err := pass(1000); err != nil {
+					return err
+				}
+				for { // the next read waits in the kernel
+					dev.roomMu.Lock()
+					waiting := dev.room > 0
+					dev.roomMu.Unlock()
+					if waiting {
+						break
+					}
+					runtime.Gosched()
+				}
+				err = dev.SetMTU(65000)
+				if room < 65000 {
+					if !errors.Is(err, errors.ErrUnsupported) || dev.MTU() != 1400 {
+						return fmt.Errorf("small buffers: MTU %d, %v", dev.MTU(), err)
+					}
+					return pass(1000)
+				}
+				if err != nil || dev.MTU() != 65000 {
+					return fmt.Errorf("grown MTU %d, %v", dev.MTU(), err)
+				}
+				return pass(60000)
+			})
+		})
+	}
 }
