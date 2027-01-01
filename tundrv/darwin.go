@@ -41,9 +41,6 @@ func (x *dev) Switch(version uint64, plans ...tunx.Plan) (tunx.Applied, error) {
 		}
 		plans[i].Routes = bsdRoutes(p.Addresses, p.Routes)
 	}
-	// As on Linux, these are assigned L3 addresses. A tentative
-	// address could never pass verification before rollback.
-	const noDAD = 0x0020 // IN6_IFF_NODAD
 	return x.plat.plan.Switch(bsdOps{p: &x.plat, addrFlags: noDAD}, &x.plat, version, plans...)
 }
 

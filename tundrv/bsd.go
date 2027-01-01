@@ -3,7 +3,9 @@
 package tundrv
 
 import (
+	"crypto/rand"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
@@ -72,6 +74,29 @@ func (p *platform) init(x *dev, _ tunx.TunConfig) error {
 	}
 	if runtime.GOOS == "darwin" {
 		p.policy.Open(uint64(p.index))
+		if ifi.MTU >= minMTU6 {
+			return p.enableIPv6()
+		}
+	}
+	return nil
+}
+
+const (
+	// noDAD is for assigned L3 addresses. A tentative address could never pass
+	// verification before rollback.
+	noDAD   = 0x0020 // IN6_IFF_NODAD
+	minMTU6 = 1280
+)
+
+// enableIPv6 gives the interface a link-local address. Without any IPv6
+// address macOS refuses every IPv6 route over it, also those of a policy that
+// only keeps IPv6 from taking another way.
+func (p *platform) enableIPv6() error {
+	ip := [16]byte{0: 0xfe, 1: 0x80}
+	_, _ = rand.Read(ip[8:])
+	ip[8] &^= 2 // not derived from a hardware address
+	if err := (bsdOps{p: p, addrFlags: noDAD}).AddAddr(netip.PrefixFrom(netip.AddrFrom16(ip), 64)); err != nil {
+		return fmt.Errorf("tunx: link-local address: %w", err)
 	}
 	return nil
 }
