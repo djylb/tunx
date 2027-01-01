@@ -14,6 +14,9 @@ import (
 	"github.com/djylb/tunx/internal/routepolicy"
 )
 
+// errNoUplink: the host itself has no way to the peer.
+var errNoUplink = errors.New("no physical route")
+
 // Resolve against the original RIB. In particular, a previously pinned /32
 // must not become its own source of truth after the uplink gateway changes.
 func (p *policy) originalPath(a netip.Addr, table routeTable) (nativeRoute, error) {
@@ -33,7 +36,7 @@ func (p *policy) originalPath(a netip.Addr, table routeTable) (nativeRoute, erro
 		}
 	}
 	if len(candidates) == 0 {
-		return nativeRoute{}, fmt.Errorf("tunx: no physical route to transport peer %s", a)
+		return nativeRoute{}, fmt.Errorf("tunx: transport peer %s: %w", a, errNoUplink)
 	}
 	chosen := candidates[0]
 	if len(candidates) > 1 {
@@ -56,7 +59,7 @@ func (p *policy) originalPath(a netip.Addr, table routeTable) (nativeRoute, erro
 		}
 	}
 	if table[chosen].unreachable {
-		return nativeRoute{}, fmt.Errorf("tunx: physical route to transport peer %s is unreachable", a)
+		return nativeRoute{}, fmt.Errorf("tunx: transport peer %s is unreachable: %w", a, errNoUplink)
 	}
 	chosen.Dst = netip.PrefixFrom(a, a.BitLen())
 	return chosen, nil
@@ -74,7 +77,9 @@ func (p *policy) covers(a netip.Addr) bool {
 }
 
 // Install physical host exceptions before publishing capturing prefixes. A
-// host route already supplied by the uplink needs no journal entry.
+// host route already supplied by the uplink needs no journal entry. A peer
+// that no uplink reaches gets its exception once one does: its sockets are
+// bound to the uplink and cannot enter the tunnel meanwhile.
 func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (map[netip.Prefix]bool, error) {
 	hosts := make(map[netip.Prefix]bool)
 	want := make(map[nativeRoute]bool)
@@ -85,6 +90,9 @@ func (p *policy) peerRoutes(v4 bool, table routeTable, check *tunx.RouteCheck) (
 			continue
 		}
 		path, err := p.originalPath(a, table)
+		if errors.Is(err, errNoUplink) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}

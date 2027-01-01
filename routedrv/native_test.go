@@ -822,6 +822,42 @@ func TestNativeRouteReceipts(t *testing.T) {
 	check()
 }
 
+// A peer that no uplink reaches needs no exception, and must not keep the
+// family of the reachable ones from being applied.
+func TestNativePeerWithoutUplink(t *testing.T) {
+	gw := netip.MustParseAddr("192.0.2.1")
+	lan := nativeRoute{Link: 1, Dst: netip.MustParsePrefix("192.0.2.0/24"), Gateway: gw}
+	near, far := netip.MustParseAddrPort("192.0.2.9:443"), netip.MustParseAddrPort("203.0.113.9:443")
+	p, table := fakeNativePolicy(t, routeTable{lan: {}})
+	p.live.TransportPeers = []netip.AddrPort{far, near}
+	r := &nativeRouter{p: p, link: 2, name: "test", done: make(chan struct{})}
+	p.links[r.link] = r
+	everything := netip.PrefixFrom(netip.IPv4Unspecified(), 0)
+	pinned := func(peer netip.AddrPort) bool {
+		_, ok := table[nativeRoute{Link: 1, Dst: netip.PrefixFrom(peer.Addr(), 32), Gateway: gw}]
+		return ok
+	}
+	apply := func(version uint64, wantFar bool) {
+		t.Helper()
+		got, err := r.Set(version, []netip.Prefix{everything}, nil, netip.Addr{}, netip.Addr{})
+		if err != nil || got.V4 != version {
+			t.Fatal(got, err)
+		}
+		if !pinned(near) || pinned(far) != wantFar {
+			t.Fatal("exceptions", table)
+		}
+	}
+	apply(1, false)
+	// The exception follows the uplink.
+	uplink := nativeRoute{Link: 1, Dst: everything, Gateway: gw}
+	table[uplink] = observedRoute{}
+	apply(2, true)
+	table[uplink] = observedRoute{unreachable: true}
+	apply(3, false)
+	delete(table, uplink)
+	apply(4, false)
+}
+
 func TestNativeDirectRouteScope(t *testing.T) {
 	gw := netip.MustParseAddr("192.0.2.1")
 	uplink := nativeRoute{Link: 1, Dst: netip.MustParsePrefix("0.0.0.0/0"), Gateway: gw}
