@@ -30,7 +30,8 @@ import (
 // family forwards when it is on for at least one interface of the host
 // (never turned on here; fwdHints say how).
 func detect() tunx.Caps {
-	var c tunx.Caps
+	v := windows.RtlGetVersion()
+	c := tunx.Caps{SingleTUN: singleAdapter(v.MajorVersion, v.MinorVersion)}
 	if !elevated() {
 		c.WhyTUN = append(c.WhyTUN, "not elevated: run with administrator privileges")
 		c.TUNLack = tunx.LackDenied
@@ -42,7 +43,6 @@ func detect() tunx.Caps {
 		return c
 	}
 	c.TUN = true
-	v := windows.RtlGetVersion()
 	h4, h6 := fwdHints(v.MajorVersion, v.MinorVersion)
 	if on, _ := hostForwards(windows.AF_INET); !on {
 		c.NoFwd4 = "IPv4 forwarding is off on every interface: " + h4 + " and route the pool to this host"
@@ -78,6 +78,10 @@ func fwdHints(major, minor uint32) (v4, v6 string) {
 	return `set IPEnableRouter=1 (DWORD) under HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters and restart Windows, or run netsh interface ipv4 set interface "<LAN>" forwarding=enabled`,
 		`run netsh interface ipv6 set interface "<LAN>" forwarding=enabled`
 }
+
+// singleAdapter: before Windows 8 (6.2) the system installs the driver again
+// for each new Wintun adapter, which stops all that exist.
+func singleAdapter(major, minor uint32) bool { return major < 6 || major == 6 && minor < 2 }
 
 // Interface types not counted as the host forwarding (netioapi/ipifcons.h).
 const (

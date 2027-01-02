@@ -92,6 +92,7 @@ Give every socket that carries the tunnel the control of `routedrv.BindSocket`. 
 ## Good to know
 
 - Windows needs `wintun.dll` next to the executable or in System32. [`tundrv`](https://pkg.go.dev/github.com/djylb/tunx/tundrv) says how to put it into your program instead.
+- Windows 7 keeps only the last TUN device that was opened, whichever program it belongs to. `Detect` says so in `SingleTUN`; share one device with `Switch`.
 - macOS chooses the name of the interface. Ask the device for it.
 - A route that already exists on the host is an error, not replaced.
 - Make the read buffer as large as the MTU. A packet that does not fit is lost and reported as `io.ErrShortBuffer`.

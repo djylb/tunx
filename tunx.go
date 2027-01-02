@@ -243,6 +243,9 @@ type Caps struct {
 	// TUN: L3 devices can be opened; TAP: L2 devices of the driver's
 	// own can be opened.
 	TUN, TAP bool
+	// SingleTUN: opening an L3 device ends all others of this kind on the
+	// host, also those of other programs. Share one with a [Switcher].
+	SingleTUN bool
 }
 
 // Uplink is a raw neighbor proxy port bound to a named Ethernet LAN,

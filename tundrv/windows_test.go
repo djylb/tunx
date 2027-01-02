@@ -152,12 +152,16 @@ func TestWindowsWintunElevated(t *testing.T) {
 	}
 }
 
-// The forwarding hints name Set-NetIPInterface only from Windows 8 on.
-func TestFwdHints(t *testing.T) {
+// Several adapters, and the Set-NetIPInterface of the forwarding hints, need
+// Windows 8.
+func TestWindowsVersions(t *testing.T) {
 	for _, c := range []struct {
 		major, minor uint32
 		new          bool
 	}{{6, 1, false}, {6, 0, false}, {6, 2, true}, {6, 3, true}, {10, 0, true}} {
+		if singleAdapter(c.major, c.minor) == c.new {
+			t.Errorf("%d.%d: several adapters allowed: %v, want %v", c.major, c.minor, !c.new, c.new)
+		}
 		v4, v6 := fwdHints(c.major, c.minor)
 		if got := strings.Contains(v4+v6, "Set-NetIPInterface"); got != c.new {
 			t.Errorf("%d.%d: %q %q", c.major, c.minor, v4, v6)
