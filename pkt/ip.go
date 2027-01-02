@@ -41,6 +41,9 @@ func ParseIP(b []byte) (Header, bool) {
 	}
 	switch b[0] >> 4 {
 	case 4:
+		if len(b) < 20 {
+			return h, false
+		}
 		ihl := int(b[0]&0x0f) * 4
 		if ihl < 20 || len(b) < ihl {
 			return h, false
