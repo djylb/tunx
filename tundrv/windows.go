@@ -96,27 +96,37 @@ func initRow[T any](p *windows.LazyProc, row *T) {
 	_ = e
 }
 
-// ifaceRows is the rows of an interface table that GetIpInterfaceTable
-// returned (a C array of NumEntries rows behind Table).
-func ifaceRows(t *windows.MibIpInterfaceTable) []windows.MibIpInterfaceRow {
-	return unsafe.Slice(&t.Table[0], t.NumEntries) //nolint:gosec // G103: NumEntries rows follow Table in the block the system returned
+// ifaceRows reads the interfaces that have family one by one: the rows of
+// GetIpInterfaceTable are shorter before Windows 8.
+func ifaceRows(family uint16) ([]windows.MibIpInterfaceRow, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	rows := make([]windows.MibIpInterfaceRow, 0, len(interfaces))
+	for _, i := range interfaces {
+		row := windows.MibIpInterfaceRow{Family: family, InterfaceIndex: uint32(i.Index)} //nolint:gosec // G115: the system's index
+		switch err := windows.GetIpInterfaceEntry(&row); {
+		case err == nil:
+			rows = append(rows, row)
+		case !errors.Is(err, windows.ERROR_NOT_FOUND) && !errors.Is(err, windows.ERROR_FILE_NOT_FOUND): // else it lacks the family, or went
+			return nil, err
+		}
+	}
+	return rows, nil
 }
 
 // hostForwards reports whether some interface of family other than
 // loopback and software tunnels forwards.
 func hostForwards(family uint16) (bool, error) {
-	var t *windows.MibIpInterfaceTable
-	if err := windows.GetIpInterfaceTable(family, &t); err != nil {
+	rows, err := ifaceRows(family)
+	if err != nil {
 		return false, err
 	}
-	defer windows.FreeMibTable(winip.Pointer(t))
-	for _, r := range ifaceRows(t) {
+	return slices.ContainsFunc(rows, func(r windows.MibIpInterfaceRow) bool {
 		typ := r.InterfaceLuid >> 48
-		if typ != ifTypeLoopback && typ != ifTypeVirtual && r.ForwardingEnabled != 0 {
-			return true, nil
-		}
-	}
-	return false, nil
+		return typ != ifTypeLoopback && typ != ifTypeVirtual && r.ForwardingEnabled != 0
+	}), nil
 }
 
 // create opens a Wintun adapter named c.Name (its %d numbered past the

@@ -185,3 +185,16 @@ func TestRouteTableReadFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestInterfaceRows(t *testing.T) {
+	rows, err := ifaceRows(windows.AF_INET)
+	if err != nil || len(rows) == 0 {
+		t.Fatal(len(rows), err)
+	}
+	for _, r := range rows {
+		i, err := net.InterfaceByIndex(int(r.InterfaceIndex))
+		if err != nil || r.Family != windows.AF_INET || r.InterfaceLuid == 0 || r.ForwardingEnabled > 1 || r.NlMtu == 0 {
+			t.Error(i, r, err)
+		}
+	}
+}
