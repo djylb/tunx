@@ -18,6 +18,7 @@ import (
 type inbound struct {
 	t         *testing.T
 	answers   chan inboundAnswer
+	skip      func(u *inboundUplink, l inboundTarget) bool // of a round
 	uplinks   []*inboundUplink
 	listeners []tunx.Listener
 	targets   []inboundTarget
@@ -91,6 +92,19 @@ func openInbound(t *testing.T, tunnel tunx.Device) *inbound {
 		for _, row := range u.gateways {
 			if err = changeRoute(row, true, ciPolicy().Table+1); err != nil {
 				t.Fatal(err)
+			}
+		}
+		// Windows first looks whether another host has the address.
+		for _, own := range u.own {
+			for end := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+				ln, e := net.Listen("tcp", netip.AddrPortFrom(own.Addr(), 0).String())
+				if e == nil {
+					_ = ln.Close()
+					break
+				}
+				if time.Now().After(end) {
+					t.Fatal(e)
+				}
 			}
 		}
 		go collect(u.name, u)
@@ -180,6 +194,9 @@ func (in *inbound) round(step string, covered, answered bool) {
 			want, timeout = "", 500*time.Millisecond
 		}
 		for _, l := range in.targets {
+			if in.skip != nil && in.skip(u, l) {
+				continue
+			}
 			src := in.peer(u, l.family, covered)
 			if got := in.ask(u, l, src, timeout); got != want {
 				in.t.Errorf("%s: answer of %v to %v by %q, want %q", step, l, src, got, want)
