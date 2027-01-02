@@ -32,6 +32,10 @@ func bindSocket(_ tunx.RouteConfig, _ string, _ int, _ syscall.RawConn) error {
 func updatePolicy(tunx.RouteConfig, tunx.RoutePolicy) error        { return tunx.ErrNoDriver }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, tunx.ErrNoDriver }
 
+func transportPaths(tunx.RouteConfig) (func(netip.Addr) (int, error), error) {
+	return nil, tunx.ErrNoDriver
+}
+
 func blockKept(tunx.RouteConfig) (bool, error) { return false, tunx.ErrNoDriver }
 
 func recoverFailOpen(tunx.RouteConfig) (Swept, error) { return Swept{}, tunx.ErrNoDriver }

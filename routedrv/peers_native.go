@@ -20,6 +20,10 @@ var errNoUplink = errors.New("no physical route")
 // Resolve against the original RIB. In particular, a previously pinned /32
 // must not become its own source of truth after the uplink gateway changes.
 func (p *policy) originalPath(a netip.Addr, table routeTable) (nativeRoute, error) {
+	return p.cheapestPath(a, table, pathMetric)
+}
+
+func (p *policy) cheapestPath(a netip.Addr, table routeTable, metric func(nativeRoute, observedRoute) (uint64, error)) (nativeRoute, error) {
 	best := -1
 	var candidates []nativeRoute
 	for row := range table {
@@ -43,7 +47,7 @@ func (p *policy) originalPath(a netip.Addr, table routeTable) (nativeRoute, erro
 		var lowest uint64
 		ambiguous := false
 		for i, row := range candidates {
-			cost, err := pathMetric(row, table[row])
+			cost, err := metric(row, table[row])
 			if err != nil {
 				return nativeRoute{}, err
 			}
@@ -165,12 +169,64 @@ func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 	return p.updatePolicy(next)
 }
 
+// transportPolicy is the policy of c, or an empty one without a claim.
+func transportPolicy(c tunx.RouteConfig) (*policy, error) {
+	p, err := active(c)
+	if errors.Is(err, errUnclaimed) {
+		return &policy{cfg: c}, nil
+	}
+	return p, err
+}
+
+// transportPaths keeps what originalPath needs of the table, with the costs
+// and interfaces that it otherwise asks the system for.
+func transportPaths(c tunx.RouteConfig) (func(netip.Addr) (int, error), error) {
+	p, err := transportPolicy(c)
+	if err != nil {
+		return nil, err
+	}
+	p.Lock()
+	defer p.Unlock()
+	if p.released {
+		return nil, net.ErrClosed
+	}
+	rows, costs, indexes := make(routeTable), make(map[nativeRoute]uint64), make(map[uint64]int)
+	for _, v4 := range []bool{true, false} {
+		table, e := readTable(v4, c.Table)
+		if e != nil {
+			return nil, e
+		}
+		for row, seen := range table {
+			if row.Scoped || p.links[row.Link] != nil || seen.marked && slices.Contains(p.log.Routes, row) {
+				continue
+			}
+			// An interface can go away meanwhile, and its routes with it.
+			if _, known := indexes[row.Link]; !known {
+				if indexes[row.Link], e = transportIndex(row.Link); e != nil {
+					delete(indexes, row.Link)
+					continue
+				}
+			}
+			if costs[row], e = pathMetric(row, seen); e != nil {
+				continue
+			}
+			rows[row] = seen
+		}
+	}
+	host := new(policy)
+	return func(addr netip.Addr) (int, error) {
+		row, e := host.cheapestPath(addr, rows, func(row nativeRoute, _ observedRoute) (uint64, error) { return costs[row], nil })
+		if e != nil {
+			return 0, e
+		}
+		return indexes[row.Link], nil
+	}, nil
+}
+
 func transportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
-	p, activeErr := active(c)
-	if errors.Is(activeErr, errUnclaimed) {
-		p = &policy{cfg: c}
-	} else if activeErr != nil {
-		return 0, activeErr
+	p, err := transportPolicy(c)
+	if err != nil {
+		return 0, err
 	}
 	p.Lock()
 	defer p.Unlock()

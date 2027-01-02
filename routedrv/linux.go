@@ -171,6 +171,10 @@ func updatePolicy(c tunx.RouteConfig, next tunx.RoutePolicy) error {
 }
 func transportInterface(tunx.RouteConfig, netip.Addr) (int, error) { return 0, nil }
 
+func transportPaths(tunx.RouteConfig) (func(netip.Addr) (int, error), error) {
+	return func(netip.Addr) (int, error) { return 0, nil }, nil
+}
+
 func blockKept(c tunx.RouteConfig) (bool, error) {
 	if err := c.Validate(); err != nil {
 		return false, err

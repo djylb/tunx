@@ -179,6 +179,31 @@ func TransportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
 	return transportInterface(c, addr)
 }
 
+// TransportPaths answers TransportInterface for many destinations out of one
+// reading of the routes of the host. Read it again after those change.
+type TransportPaths struct {
+	find func(netip.Addr) (int, error)
+}
+
+// ReadTransportPaths reads the routes of the host.
+func ReadTransportPaths(c tunx.RouteConfig) (TransportPaths, error) {
+	if err := c.Validate(); err != nil {
+		return TransportPaths{}, err
+	}
+	find, err := transportPaths(c)
+	return TransportPaths{find}, err
+}
+
+// Interface makes no system call. An address with a zone names its interface
+// itself and is refused.
+func (p TransportPaths) Interface(addr netip.Addr) (int, error) {
+	addr = addr.Unmap()
+	if !addr.IsValid() || addr.IsUnspecified() || addr.Zone() != "" {
+		return 0, errors.New("tunx: invalid transport destination")
+	}
+	return p.find(addr)
+}
+
 func sameConfig(a, b tunx.RouteConfig) bool {
 	return a.Table == b.Table && a.BlockTable == b.BlockTable && a.PriorityBase == b.PriorityBase && a.OwnerTables == b.OwnerTables &&
 		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) && slices.Equal(a.Listeners, b.Listeners) &&
