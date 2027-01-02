@@ -241,9 +241,9 @@ func transportInterface(c tunx.RouteConfig, addr netip.Addr) (int, error) {
 			}
 			zone = ifc.Name
 		}
-		link, err := interfaceID(zone)
-		if err != nil {
-			return 0, err
+		link, linkErr := interfaceID(zone)
+		if linkErr != nil {
+			return 0, linkErr
 		}
 		if p.links[link] != nil {
 			return 0, errors.New("tunx: scoped transport interface is the tunnel")

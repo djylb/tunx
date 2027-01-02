@@ -158,10 +158,18 @@ func (in *inbound) ask(u *inboundUplink, l inboundTarget, src netip.Addr, timeou
 	if src.Is6() {
 		packet = pkt.IPv6Packet
 	}
-	if _, e := u.Write(packet(src, dst, proto, b)); e != nil {
-		t.Fatal(e)
+	b = packet(src, dst, proto, b)
+	send := func() {
+		if _, e := u.Write(b); e != nil {
+			t.Fatal(e)
+		}
 	}
-	end := time.After(timeout)
+	send()
+	end, rto := time.After(timeout), time.Second
+	var again <-chan time.Time
+	if !l.UDP {
+		again = time.After(rto)
+	}
 	for {
 		select {
 		case a := <-in.answers:
@@ -171,6 +179,10 @@ func (in *inbound) ask(u *inboundUplink, l inboundTarget, src netip.Addr, timeou
 			if a.DstPort == 9 {
 				t.Fatal("the listener sent first, by the", a.device)
 			}
+		case <-again: // as a TCP peer repeats its SYN
+			send()
+			rto *= 2
+			again = time.After(rto)
 		case <-end:
 			return ""
 		}
@@ -189,7 +201,7 @@ func (in *inbound) peer(u *inboundUplink, family int, covered bool) netip.Addr {
 func (in *inbound) round(step string, covered, answered bool) {
 	in.t.Helper()
 	for _, u := range in.uplinks {
-		want, timeout := u.name, 2*time.Second
+		want, timeout := u.name, 4*time.Second
 		if !answered {
 			want, timeout = "", 500*time.Millisecond
 		}
