@@ -105,7 +105,7 @@ func ifaceRows(family uint16) ([]windows.MibIpInterfaceRow, error) {
 	}
 	rows := make([]windows.MibIpInterfaceRow, 0, len(interfaces))
 	for _, i := range interfaces {
-		row := windows.MibIpInterfaceRow{Family: family, InterfaceIndex: uint32(i.Index)} //nolint:gosec // G115: the system's index
+		row := windows.MibIpInterfaceRow{Family: family, InterfaceIndex: uint32(i.Index)}
 		switch err := windows.GetIpInterfaceEntry(&row); {
 		case err == nil:
 			rows = append(rows, row)
