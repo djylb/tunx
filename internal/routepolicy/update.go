@@ -22,8 +22,8 @@ type Ops struct {
 	Routes  func() error
 	Permit  func([]netip.AddrPort) error
 	Finish  func() error
-	// Listen puts the listeners of State into force, without those in closed.
-	// Nil where replies need no permission.
+	// Listen puts the listeners and local networks of State into force, without
+	// the listeners in closed. Nil where neither needs permission.
 	Listen func(closed []tunx.Listener) error
 }
 
@@ -33,7 +33,7 @@ func (s *State) Update(next tunx.RoutePolicy, ops Ops) error {
 	if err := next.Validate(); err != nil {
 		return err
 	}
-	if err := s.listen(next.Listeners, ops); err != nil {
+	if err := s.listen(next, ops); err != nil {
 		return err
 	}
 	local := s.Pending || s.TunnelLocal != next.TunnelLocal
@@ -68,18 +68,18 @@ func (s *State) Update(next tunx.RoutePolicy, ops Ops) error {
 	return fmt.Errorf("tunx: policy change incomplete, strict guard retained: %w", err)
 }
 
-func (s *State) listen(next []tunx.Listener, ops Ops) error {
-	old := s.Listeners
-	if slices.Equal(old, next) {
+func (s *State) listen(next tunx.RoutePolicy, ops Ops) error {
+	old, networks := s.Listeners, s.LocalNetworks
+	if slices.Equal(old, next.Listeners) && slices.Equal(networks, next.LocalNetworks) {
 		return nil
 	}
-	s.Listeners = slices.Clone(next)
+	s.Listeners, s.LocalNetworks = slices.Clone(next.Listeners), slices.Clone(next.LocalNetworks)
 	if ops.Listen == nil {
 		return nil
 	}
-	closed := slices.DeleteFunc(slices.Clone(old), func(l tunx.Listener) bool { return slices.Contains(next, l) })
+	closed := slices.DeleteFunc(slices.Clone(old), func(l tunx.Listener) bool { return slices.Contains(next.Listeners, l) })
 	if err := ops.Listen(closed); err != nil {
-		s.Listeners = old
+		s.Listeners, s.LocalNetworks = old, networks
 		return err
 	}
 	return nil

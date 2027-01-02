@@ -369,3 +369,24 @@ func TestFollowTableJoinsChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The local networks pass the block, but a resolver there does not.
+func TestPFLocalNetworks(t *testing.T) {
+	p := &policy{cfg: ciPolicy()}
+	without, err := pfRules(p, nil, true)
+	if err != nil || strings.Contains(without, "port = 53") {
+		t.Fatal(without, err)
+	}
+	p.live.LocalNetworks = []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("fe80::/10")}
+	rules, err := pfRules(p, nil, true)
+	if err != nil || !strings.HasSuffix(rules, `block drop out quick proto { tcp udp } from any to any port = 53 ! tagged tunx_21700
+pass out inet from any to 192.0.2.0/24 no state tag tunx_21700
+pass out inet6 from any to fe80::/10 no state tag tunx_21700
+block drop out quick all ! tagged tunx_21700
+`) {
+		t.Fatal(rules, err)
+	}
+	if rules, err = pfRules(p, nil, false); err != nil || strings.Contains(rules, "192.0.2.0/24") {
+		t.Fatal(rules, err)
+	}
+}

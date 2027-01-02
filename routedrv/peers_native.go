@@ -295,7 +295,8 @@ func (p *policy) listen(closed []tunx.Listener) error {
 	return p.ops.hangUp(closed)
 }
 
-// Native kill switches already deny physical LAN traffic in both modes.
+// Native kill switches deny physical LAN traffic in both modes, except to the
+// local networks of the policy.
 // Hold one across route replacement even for DNS-only or unguarded plans.
 func (p *policy) tighten() error {
 	if p.guard == nil {

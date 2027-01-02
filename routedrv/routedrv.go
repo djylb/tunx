@@ -156,8 +156,8 @@ func BindSocket(c tunx.RouteConfig, network string, uplink int, conn syscall.Raw
 // original configuration. It also works before opening a router. Keep the
 // claim and guard open and repeat an interrupted change to finish it.
 //
-// next replaces the whole policy: a nil list removes all peers or listeners. Invalid
-// settings fail before any change. When TunnelLocal changes, other traffic
+// next replaces the whole policy: a nil list removes all peers, listeners or
+// local networks. Invalid settings fail before any change. When TunnelLocal changes, other traffic
 // of the host is blocked for a moment, also without a guard, so expect
 // unrelated connections to pause. If that is interrupted, the error says
 // whether the block is in place; keep the claim and call again with the same
@@ -206,6 +206,6 @@ func (p TransportPaths) Interface(addr netip.Addr) (int, error) {
 
 func sameConfig(a, b tunx.RouteConfig) bool {
 	return a.Table == b.Table && a.BlockTable == b.BlockTable && a.PriorityBase == b.PriorityBase && a.OwnerTables == b.OwnerTables &&
-		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) && slices.Equal(a.Listeners, b.Listeners) &&
+		a.Mark == b.Mark && a.TunnelLocal == b.TunnelLocal && slices.Equal(a.TransportPeers, b.TransportPeers) && slices.Equal(a.Listeners, b.Listeners) && slices.Equal(a.LocalNetworks, b.LocalNetworks) &&
 		reflect.ValueOf(a.Report) == reflect.ValueOf(b.Report) //nolint:govet // reflectvaluecompare: compare callback identity, including closure data.
 }

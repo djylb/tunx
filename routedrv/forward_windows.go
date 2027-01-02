@@ -191,24 +191,10 @@ func forwardFilter(pin *runtime.Pinner, keys wfpKeys, name *uint16, r ForwardRul
 		pin.Pin(&id)
 		return condition{key, 0, wfpValue{fwpUint64, uintptr(winip.Pointer(&id))}}
 	}
-	prefix := func(key windows.GUID, p netip.Prefix) condition {
-		if v6 {
-			v := struct {
-				addr [16]byte
-				bits uint8
-			}{p.Addr().As16(), uint8(p.Bits())}
-			pin.Pin(&v)
-			return condition{key, 0, wfpValue{0x101, uintptr(winip.Pointer(&v))}}
-		}
-		b := p.Addr().As4()
-		v := [2]uint32{binary.BigEndian.Uint32(b[:]), ^uint32(0) << (32 - p.Bits())}
-		pin.Pin(&v)
-		return condition{key, 0, wfpValue{0x100, uintptr(winip.Pointer(&v))}}
-	}
 	permit := r.Incoming != 0 && r.Outgoing != 0
 	var conds []condition
 	if permit {
-		conds = append(conds, prefix(sourceAddress, r.Source), prefix(destinationAddress, r.Destination))
+		conds = append(conds, prefixCondition(pin, sourceAddress, r.Source), prefixCondition(pin, destinationAddress, r.Destination))
 	}
 	if r.Incoming != 0 {
 		conds = append(conds, link(localInterface, r.Incoming))
@@ -217,4 +203,19 @@ func forwardFilter(pin *runtime.Pinner, keys wfpKeys, name *uint16, r ForwardRul
 		conds = append(conds, link(forwardInterface, r.Outgoing))
 	}
 	return newWFPFilter(keys, name, layer, false, permit, conds)
+}
+
+func prefixCondition(pin *runtime.Pinner, key windows.GUID, p netip.Prefix) condition {
+	if p.Addr().Is6() {
+		v := struct {
+			addr [16]byte
+			bits uint8
+		}{p.Addr().As16(), uint8(p.Bits())}
+		pin.Pin(&v)
+		return condition{key, 0, wfpValue{0x101, uintptr(winip.Pointer(&v))}}
+	}
+	b := p.Addr().As4()
+	v := [2]uint32{binary.BigEndian.Uint32(b[:]), ^uint32(0) << (32 - p.Bits())}
+	pin.Pin(&v)
+	return condition{key, 0, wfpValue{0x100, uintptr(winip.Pointer(&v))}}
 }

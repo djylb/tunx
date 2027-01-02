@@ -520,6 +520,12 @@ type RoutePolicy struct {
 	// its connections. The guards of Linux and Windows let replies through
 	// without this.
 	Listeners []Listener
+	// LocalNetworks stay reachable outside the tunnel while the exit guard of
+	// macOS or Windows blocks, all but port 53 over TCP and UDP there. That
+	// guard blocks every network of the host without it. Keep the list up to
+	// date with the networks the host is on. The guard of Linux goes by the
+	// routes of the host, see TunnelLocal.
+	LocalNetworks []netip.Prefix
 }
 
 // Listener is a listening socket. An unspecified IPv6 address stands for both
@@ -539,6 +545,11 @@ func (c RoutePolicy) Validate() error {
 	for _, l := range c.Listeners {
 		if a := l.Addr; !a.IsValid() || a.Port() == 0 || a.Addr().IsMulticast() || a.Addr().Zone() != "" || a.Addr().Is4In6() {
 			return fmt.Errorf("tunx: invalid listener %v", a)
+		}
+	}
+	for _, n := range c.LocalNetworks {
+		if !n.IsValid() || n.Bits() == 0 || n != n.Masked() || n.Addr().Is4In6() {
+			return fmt.Errorf("tunx: invalid local network %v", n)
 		}
 	}
 	return nil

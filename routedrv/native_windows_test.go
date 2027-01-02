@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -416,6 +417,39 @@ func TestWFPFilterFlags(t *testing.T) {
 			if rule.activeFor(block) {
 				t.Error("disabled filter reported active")
 			}
+		}
+	}
+}
+
+// The local networks pass the block, but a resolver there does not.
+func TestWFPLocalNetworks(t *testing.T) {
+	local := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("fe80::/10")}
+	for _, c := range []struct {
+		layer  windows.GUID
+		local  []netip.Prefix
+		block  bool
+		permit int
+	}{{connect4, local, true, 2}, {connect6, local, true, 1}, {connect6, local[:2], true, 0}, {connect4, nil, true, 0}, {connect4, local, false, 0}} {
+		var pin runtime.Pinner
+		permits, dns := 0, 0
+		for _, f := range portFilters(&pin, wfpKeys{}, nil, c.layer, c.local, c.block) {
+			conds := unsafe.Slice(f.conditions, f.count)
+			switch {
+			case f.action == fwpPermit && f.weight.value == 5 && len(conds) == 1 && conds[0].key == remoteAddress:
+				permits++
+			case f.action == fwpBlock && f.weight.value == 10 && conds[0].key == remotePort && conds[0].value.value == 53:
+				dns++
+			default:
+				t.Errorf("%+v", f)
+			}
+		}
+		pin.Unpin()
+		want := 2 // TCP and UDP
+		if c.block && c.permit == 0 {
+			want = 0
+		}
+		if permits != c.permit || dns != want {
+			t.Errorf("%+v: %d permits, %d for DNS", c, permits, dns)
 		}
 	}
 }

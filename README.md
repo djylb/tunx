@@ -96,7 +96,7 @@ Give every socket that carries the tunnel the control of `routedrv.BindSocket`. 
 - macOS chooses the name of the interface. Ask the device for it.
 - A route that already exists on the host is an error, not replaced.
 - Make the read buffer as large as the MTU. A packet that does not fit is lost and reported as `io.ErrShortBuffer`.
-- On macOS and Windows the kill switch also blocks the LAN.
+- On macOS and Windows the kill switch also blocks the LAN, except for the `LocalNetworks` of the route policy.
 
 See the [API reference](https://pkg.go.dev/github.com/djylb/tunx) for the rest.
 

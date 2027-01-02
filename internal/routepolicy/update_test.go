@@ -91,3 +91,31 @@ func TestPolicyListeners(t *testing.T) {
 		t.Fatal("kept a refused change", s.Listeners, err)
 	}
 }
+
+// A network the host has left is taken out at once.
+func TestPolicyLocalNetworks(t *testing.T) {
+	a, b := netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24")
+	var s State
+	var inForce []netip.Prefix
+	var fault error
+	ops := Ops{Listen: func([]tunx.Listener) error {
+		if fault == nil {
+			inForce = s.LocalNetworks
+		}
+		return fault
+	}}
+	for _, next := range [][]netip.Prefix{{a}, {b}, nil, {a}} {
+		if err := s.Update(tunx.RoutePolicy{LocalNetworks: next}, ops); err != nil || !slices.Equal(inForce, next) {
+			t.Fatal(next, inForce, err)
+		}
+	}
+	fault = errors.New("refused")
+	if err := s.Update(tunx.RoutePolicy{LocalNetworks: []netip.Prefix{b}}, ops); !errors.Is(err, fault) || !slices.Equal(s.LocalNetworks, []netip.Prefix{a}) {
+		t.Fatal(s.LocalNetworks, err)
+	}
+	for _, bad := range []netip.Prefix{{}, netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("192.0.2.1/24")} {
+		if err := (tunx.RoutePolicy{LocalNetworks: []netip.Prefix{bad}}).Validate(); err == nil {
+			t.Error("accepted", bad)
+		}
+	}
+}

@@ -162,9 +162,15 @@ func pfRules(p *policy, peers []netip.AddrPort, block bool) (string, error) {
 		_, _ = fmt.Fprintf(&b, "pass out inet6 proto 58 all icmp6-type { 133 134 135 136 } no state tag %s\n", tag)
 		_, _ = fmt.Fprintf(&b, "pass out inet proto udp from any port 67:68 to any port 67:68 no state tag %s\n", tag)
 		_, _ = fmt.Fprintf(&b, "pass out inet6 proto udp from any port 546:547 to any port 546:547 no state tag %s\n", tag)
-		_, _ = fmt.Fprintf(&b, "block drop out quick all ! tagged %s\n", tag)
-	} else {
+	}
+	if !block || len(p.live.LocalNetworks) != 0 { // no resolver there either
 		_, _ = fmt.Fprintf(&b, "block drop out quick proto { tcp udp } from any to any port = 53 ! tagged %s\n", tag)
+	}
+	if block {
+		for _, n := range p.live.LocalNetworks {
+			_, _ = fmt.Fprintf(&b, "pass out %s from any to %s no state tag %s\n", pfFamilyName(n), n, tag)
+		}
+		_, _ = fmt.Fprintf(&b, "block drop out quick all ! tagged %s\n", tag)
 	}
 	return b.String(), nil
 }

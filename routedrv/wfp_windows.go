@@ -404,8 +404,7 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 	}
 	var ids []uint64
 	for _, layer := range connectLayers {
-		add := func(permit bool, conds ...condition) error {
-			filter := newWFPFilter(keys, name, layer, block, permit, conds)
+		install := func(filter wfpFilter) error {
 			var id uint64
 			status, _, _ := filterAdd.Call(h, uintptr(winip.Pointer(&filter)), 0, uintptr(winip.Pointer(&id)))
 			if status != 0 {
@@ -413,6 +412,9 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 			}
 			ids = append(ids, id)
 			return nil
+		}
+		add := func(permit bool, conds ...condition) error {
+			return install(newWFPFilter(keys, name, layer, block, permit, conds))
 		}
 		if err = add(true, condition{conditionFlags, 6, wfpValue{fwpUint32, 1}}); err != nil {
 			return nil, err
@@ -453,20 +455,45 @@ func installFilters(h uintptr, p *policy, keys wfpKeys, name *uint16, peers []ne
 			}
 		}
 		if block {
-			err = add(false)
-		} else {
-			for _, proto := range []uintptr{windows.IPPROTO_TCP, windows.IPPROTO_UDP} {
-				err = add(false, condition{remotePort, 0, wfpValue{fwpUint16, 53}}, condition{ipProtocol, 0, wfpValue{fwpUint8, proto}})
-				if err != nil {
-					break
-				}
+			if err = add(false); err != nil {
+				return nil, err
 			}
 		}
+		var pin runtime.Pinner
+		for _, filter := range portFilters(&pin, keys, name, layer, p.live.LocalNetworks, block) {
+			if err = install(filter); err != nil {
+				break
+			}
+		}
+		pin.Unpin()
 		if err != nil {
 			return nil, err
 		}
 	}
 	return ids, nil
+}
+
+// portFilters are the filters below the exceptions of the guard. Without the
+// block only DNS is stopped. With it the local networks are let through, and
+// above that DNS is stopped there as well.
+func portFilters(pin *runtime.Pinner, keys wfpKeys, name *uint16, layer windows.GUID, local []netip.Prefix, block bool) []wfpFilter {
+	var out []wfpFilter
+	for _, n := range local {
+		if block && n.Addr().Is4() == (layer == connect4) {
+			filter := newWFPFilter(keys, name, layer, block, true, []condition{prefixCondition(pin, remoteAddress, n)})
+			filter.weight.value = 5
+			out = append(out, filter)
+		}
+	}
+	if block && len(out) == 0 {
+		return nil
+	}
+	for _, proto := range []uintptr{windows.IPPROTO_TCP, windows.IPPROTO_UDP} {
+		filter := newWFPFilter(keys, name, layer, block, false, []condition{{remotePort, 0, wfpValue{fwpUint16, 53}}, {ipProtocol, 0, wfpValue{fwpUint8, proto}}})
+		filter.weight.value = 10
+		out = append(out, filter)
+	}
+	return out
 }
 
 // The kernel derives a flow's application ID from the long image path. A
