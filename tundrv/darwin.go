@@ -13,6 +13,9 @@ import (
 	"github.com/djylb/tunx/ifplan"
 )
 
+// scopedRoute marks a route that only sockets bound to its interface use.
+const scopedRoute = unix.RTF_IFSCOPE
+
 // create opens a utun: macOS names it (utunN), the program prefix cannot
 // be kept.
 func (dr *Driver) create(c tunx.TunConfig) (tun.Device, error) { return tun.CreateTUN("utun", c.MTU) }

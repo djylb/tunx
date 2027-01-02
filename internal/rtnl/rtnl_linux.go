@@ -389,7 +389,16 @@ func (o ifOps) DelAddr(a netip.Prefix) error {
 	}
 	return addrReq(o.fd, unix.RTM_DELADDR, o.index, a)
 }
-func (o ifOps) AddRoute(r tunx.Route) error { return routeReq(o.fd, unix.RTM_NEWROUTE, o.index, r) }
+
+// AddRoute adds r where nothing else routes its prefix. That of a multicast
+// group goes behind those of other interfaces.
+func (o ifOps) AddRoute(r tunx.Route) error {
+	if r.Dst.Addr().IsMulticast() {
+		return sendRoute(o.fd, unix.RTM_NEWROUTE, unix.NLM_F_CREATE|unix.NLM_F_APPEND, o.index, r)
+	}
+	return routeReq(o.fd, unix.RTM_NEWROUTE, o.index, r)
+}
+
 func (o ifOps) DelRoute(r tunx.Route) error { return routeReq(o.fd, unix.RTM_DELROUTE, o.index, r) }
 
 func family(a netip.Addr) uint8 {

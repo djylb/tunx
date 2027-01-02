@@ -10,6 +10,9 @@ import (
 
 type lifetimeSeconds = unix.Time_t
 
+// scopedRoute is zero: routes are not bound to an interface here.
+const scopedRoute = 0
+
 func initPacketHeader(fd int) error {
 	const tunSIFHEAD = 0x80047460 // _IOW('t', 96, int)
 	return unix.IoctlSetPointerInt(fd, tunSIFHEAD, 1)

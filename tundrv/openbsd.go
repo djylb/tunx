@@ -12,6 +12,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// scopedRoute is zero: routes are not bound to an interface here.
+const scopedRoute = 0
+
 func initPacketHeader(int) error { return nil } // tun(4) always supplies the address family.
 
 // RTAX_IFP selects the interface. An AF_LINK gateway would describe a

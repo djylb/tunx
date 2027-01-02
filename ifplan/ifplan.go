@@ -17,7 +17,9 @@ import (
 
 // Ops are the system operations on one interface. AddAddr of an address
 // already there returns fs.ErrExist; AddRoute of a prefix already routed anywhere
-// fails (routes are exclusive: never shadow or replace another route).
+// fails (routes are exclusive: never shadow or replace another route). Only
+// multicast destinations may be routed on other interfaces too, on Windows,
+// Linux and macOS.
 type Ops interface {
 	AddAddr(a netip.Prefix) error
 	DelAddr(a netip.Prefix) error

@@ -48,7 +48,8 @@ type platform struct {
 	name   string
 	plan   ifplan.State
 	policy routepolicy.Device
-	seq    atomic.Int32 // numbers the routing messages
+	seq    atomic.Int32          // numbers the routing messages
+	scoped map[netip.Prefix]bool // groups routed for sockets of the interface only
 }
 
 // init records the interface identity and brings the link up.
@@ -137,6 +138,9 @@ func (o bsdOps) Inspect() (ifplan.Observed, error) {
 	}
 	if ifi.Name != o.p.name {
 		return ifplan.Observed{}, net.ErrClosed
+	}
+	if err = o.unscope(); err != nil {
+		return ifplan.Observed{}, err
 	}
 	addrs, err := ifi.Addrs()
 	if err != nil {
@@ -333,18 +337,90 @@ func (o bsdOps) AddAddr(a netip.Prefix) error {
 func (o bsdOps) DelAddr(a netip.Prefix) error { return o.addrIoctl(a, false) }
 
 // AddRoute adds r as an interface route on the interface; a route of the same
-// prefix anywhere is EEXIST (never replaced).
+// prefix anywhere is EEXIST (never replaced). A multicast group that another
+// interface has is added for sockets of this interface only, where the system
+// has such routes.
 func (o bsdOps) AddRoute(route tunx.Route) error {
 	r := route.Dst
-	return o.route(unix.RTM_ADD, r)
+	if scopedRoute == 0 || !r.Addr().IsMulticast() {
+		return o.route(unix.RTM_ADD, r, 0)
+	}
+	taken, err := o.groupsElsewhere()
+	if err != nil {
+		return err
+	}
+	if !taken[r] {
+		delete(o.p.scoped, r)
+		return o.route(unix.RTM_ADD, r, 0)
+	}
+	if err = o.route(unix.RTM_ADD, r, scopedRoute); err != nil {
+		return err
+	}
+	if o.p.scoped == nil {
+		o.p.scoped = map[netip.Prefix]bool{}
+	}
+	o.p.scoped[r] = true
+	return nil
 }
 
 func (o bsdOps) DelRoute(route tunx.Route) error {
 	r := route.Dst
-	return o.route(unix.RTM_DELETE, r)
+	if !o.p.scoped[r] {
+		return o.route(unix.RTM_DELETE, r, 0)
+	}
+	err := o.route(unix.RTM_DELETE, r, scopedRoute)
+	if err == nil {
+		delete(o.p.scoped, r)
+	}
+	return err
 }
 
-func (o bsdOps) route(typ int, r netip.Prefix) error {
+// unscope makes the scoped routes general ones as soon as no other interface
+// has those.
+func (o bsdOps) unscope() error {
+	if len(o.p.scoped) == 0 {
+		return nil
+	}
+	taken, err := o.groupsElsewhere()
+	if err != nil {
+		return err
+	}
+	for r := range o.p.scoped {
+		if !taken[r] && o.route(unix.RTM_ADD, r, 0) == nil {
+			_ = o.route(unix.RTM_DELETE, r, scopedRoute)
+			delete(o.p.scoped, r)
+		}
+	}
+	return nil
+}
+
+// groupsElsewhere returns the multicast groups with a general route on another
+// interface. Adding one again is no reliable question: for IPv6 macOS then
+// replaces a route without a gateway.
+func (o bsdOps) groupsElsewhere() (map[netip.Prefix]bool, error) {
+	rib, err := route.FetchRIB(unix.AF_UNSPEC, route.RIBTypeRoute, 0)
+	if err != nil {
+		return nil, err
+	}
+	msgs, err := parseOwnedRoutes(rib)
+	if err != nil {
+		return nil, err
+	}
+	out := map[netip.Prefix]bool{}
+	for _, m := range msgs {
+		rm, ok := m.(*route.RouteMessage)
+		// Those the kernel makes for its own use are not static.
+		if !ok || rm.Index == o.p.index || rm.Flags&unix.RTF_STATIC == 0 || rm.Flags&scopedRoute != 0 || len(rm.Addrs) <= unix.RTAX_DST {
+			continue
+		}
+		if p := routePrefix(rm); p.IsValid() && p.Addr().IsMulticast() {
+			out[p] = true
+		}
+	}
+	return out, nil
+}
+
+func (o bsdOps) route(typ int, r netip.Prefix, flags int) error {
 	dst, m := r.Masked().Addr(), mask(r)
 	var addrs [unix.RTAX_MAX]route.Addr
 	if dst.Is4() {
@@ -353,7 +429,7 @@ func (o bsdOps) route(typ int, r netip.Prefix) error {
 		addrs[unix.RTAX_DST], addrs[unix.RTAX_NETMASK] = &route.Inet6Addr{IP: dst.As16()}, &route.Inet6Addr{IP: m.As16()}
 	}
 	setRouteInterface(&addrs, o.p, dst)
-	msg := route.RouteMessage{Version: unix.RTM_VERSION, Type: typ, Flags: unix.RTF_UP | unix.RTF_STATIC,
+	msg := route.RouteMessage{Version: unix.RTM_VERSION, Type: typ, Flags: unix.RTF_UP | unix.RTF_STATIC | flags,
 		Index: o.p.index, ID: uintptr(os.Getpid()), Seq: int(o.p.seq.Add(1)), Addrs: addrs[:]}
 	if r.Bits() == r.Addr().BitLen() {
 		msg.Flags |= unix.RTF_HOST

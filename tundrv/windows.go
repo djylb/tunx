@@ -459,15 +459,18 @@ func (o winOps) DelAddr(a netip.Prefix) error {
 }
 
 // AddRoute adds r on this adapter only if no other interface routes the
-// same prefix (never shadow or replace another route).
+// same prefix (never shadow or replace another route). Multicast is routed on
+// each interface by itself.
 func (o winOps) AddRoute(route tunx.Route) error {
 	r := route.Dst.Masked()
-	idx, err := o.routedElsewhere(r)
-	if err != nil {
-		return err
-	}
-	if idx != 0 {
-		return errors.New("tunx: already routed via interface " + strconv.Itoa(int(idx)))
+	if !r.Addr().IsMulticast() {
+		idx, err := o.routedElsewhere(r)
+		if err != nil {
+			return err
+		}
+		if idx != 0 {
+			return errors.New("tunx: already routed via interface " + strconv.Itoa(int(idx)))
+		}
 	}
 	return o.changeRoute(o.luid, r, netip.Addr{}, 0, true)
 }
